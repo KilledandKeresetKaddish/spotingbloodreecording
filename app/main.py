@@ -474,8 +474,8 @@ def save_interval(conn: sqlite3.Connection, item_id: str, every: int, start: dat
 def keep_settings(conn: sqlite3.Connection, item_id: str) -> None:
     """Before the reminders of a medication are set anew, for as_set."""
     times = conn.execute("SELECT time, since FROM item_reminders WHERE item_id = ?", (item_id,))
-    conn.execute("INSERT INTO replaced_reminders (item_id, times, remind_every, remind_after, until)"
-                 " SELECT id, ?, remind_every, remind_after, ? FROM items WHERE id = ?",
+    conn.execute("INSERT INTO replaced_reminders (item_id, times, remind_every, remind_from, remind_after, until)"
+                 " SELECT id, ?, remind_every, remind_from, remind_after, ? FROM items WHERE id = ?",
                  (json.dumps({r["time"]: r["since"] for r in times}), utc_text(utc_now()), item_id))
 
 
@@ -487,23 +487,26 @@ def as_set(conn: sqlite3.Connection, meds: list[desk.Med], moment: datetime) -> 
         was.setdefault(r["item_id"], r)
     return [m if m.id not in was else replace(
         m, times={t: datetime.fromisoformat(since) for t, since in json.loads(was[m.id]["times"]).items()},
-        every=was[m.id]["remind_every"], after=was[m.id]["remind_after"]) for m in meds]
+        every=was[m.id]["remind_every"], after=was[m.id]["remind_after"],
+        start=date.fromisoformat(was[m.id]["remind_from"]) if was[m.id]["remind_from"] else None) for m in meds]
 
 
 def restore_intervals(conn: sqlite3.Connection, intervals: dict[str, tuple[int, date, float]],
-                      ids: dict[int, int], last_dose: dict[str, str]) -> None:
+                      ids: dict[str, dict[int, int]], last_dose: dict[str, str]) -> None:
     """The last step of an import, when its entries are in. ``intervals`` has for each medication
     every how many days, the next day, and the file's newest entry when that was set; ``ids``
-    turns the file's entry ids into the ones here."""
+    turns the ids of its entries in the file into the ones here."""
     for item_id, (every, start, limit) in intervals.items():
-        save_interval(conn, item_id, every, start, max((new for old, new in ids.items() if old <= limit), default=0))
-    # These count as well, although their ids can be lower: doses taken here since the backup was
-    # made, and the file's later ones when an earlier one was gone here and had to be added again.
+        mine = ids.get(item_id, {})
+        before = max((new for old, new in mine.items() if old <= limit), default=0)
+        # one from before that was gone here has come back with the highest id: the later ones still count
+        later = min((new for old, new in mine.items() if old > limit), default=math.inf)
+        save_interval(conn, item_id, every, start, min(before, later - 1))
+    # doses taken here since the backup was made count as well, although their ids can be older
     for med in medications(conn, ZoneInfo("UTC"), utc_now().date(), hidden=True):
         if med.id in intervals and med.every > 1:
-            later = {new for old, new in ids.items() if old > intervals[med.id][2]}
-            newer = [desk.dose_day(d, med.times) for d in med.doses if d.id <= med.after
-                     and (d.id in later or d.day.isoformat() > last_dose.get(med.id, ""))]
+            newer = [desk.dose_day(d, med.times) for d in med.doses
+                     if d.id <= med.after and d.day.isoformat() > last_dose.get(med.id, "")]
             if newer:
                 save_interval(conn, med.id, med.every, max(med.start, max(newer) + med.every * DAY), med.after)
 
@@ -1175,7 +1178,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         added = {"categories": 0, "items": 0, "entries": 0, "skipped": 0, "missing_item": 0}
         # entries of items deleted here (or missing from the file) are skipped and counted as missing_item
         pins: list[str] = []  # items marked on the strip in the file, in file order
-        ids: dict[int, int] = {}  # the file's entry ids, and the ones they have here
+        ids: dict[str, dict[int, int]] = {}  # per item: the file's entry ids, and the ones they have here
         matched: set[int] = set()  # entries here that one of the file's stands for
         last_dose: dict[str, str] = {}  # by date, as far as the file goes
         # medications: every how many days, the next day, and the newest entry of the file when that was set
@@ -1282,7 +1285,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     added["entries"] += 1
                 matched.add(entry_id)
                 if e.get("id"):
-                    ids[e["id"]] = entry_id
+                    ids.setdefault(item["id"], {})[e["id"]] = entry_id
                 if e.get("reminder") and (restore or not duplicate):
                     popup = desk.parse_reminder(e["reminder"])
                     if popup is None:

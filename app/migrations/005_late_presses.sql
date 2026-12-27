@@ -4,7 +4,8 @@
 CREATE TABLE replaced_reminders (
     item_id      TEXT NOT NULL,
     times        TEXT NOT NULL,     -- {"13:00": 加上它的时刻, …}
-    remind_every INTEGER NOT NULL,  -- 这两样和 items 里的同名
+    remind_every INTEGER NOT NULL,  -- 这三样和 items 里的同名
+    remind_from  TEXT,
     remind_after INTEGER NOT NULL,
     until        TEXT NOT NULL      -- 换掉的时刻，UTC
 );

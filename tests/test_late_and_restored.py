@@ -81,6 +81,21 @@ def test_a_popup_from_before_the_move_to_another_server(client, two, tmp_path):
     assert [e["item_id"] for e in c.get("/api/days/2030-03-01").json()["entries"]] == [a, b]
 
 
+def test_a_popup_that_fits_nothing_that_is_known(client, clock, db, tmp_path):
+    """The new server was set up from a file without 08:00, which the popup before the move still
+    had. The morning's dose does not answer the evening's popup."""
+    clock.now = at("2030-03-01 07:00")
+    med = add_med(client, "药物A", "08:00", "22:00")
+    record(client, med, "2030-03-01", "08:05")
+    clock.now = at("2030-03-01 09:00")
+    shown = popup(client, "med.20300301.2200")
+    data = client.get("/api/export.json").json()
+    c = restored(tmp_path, {**data, "items": [{**i, "reminders": ["22:00"]} if i["id"] == med else i for i in data["items"]]})
+    clock.now = at("2030-03-01 22:30")
+    assert send(c, shown, "2030-03-01 22:01") == "ok"
+    assert [e["time"] for e in c.get("/api/days/2030-03-01").json()["entries"]] == ["08:05", "22:01"]
+
+
 def test_a_press_for_something_that_was_deleted(client, two, db):
     a, b, shown = two
     client.delete(f"/api/items/{b}")
@@ -258,16 +273,44 @@ def test_how_often_it_was_taken_when_the_popup_was_synced(client, clock, db, was
     assert send(client, shown, "2030-03-03 22:01") == "ok" and len(written(db)) == count
 
 
+def test_the_evening_of_a_day_it_was_taken(client, clock, db):
+    """Set to every three days after the morning's dose, then an older dose is written down: the
+    evening still rings, because of the morning, and its press is a second dose."""
+    clock.now = at("2030-03-02 08:10")
+    med = add_med(client, "药物A", "08:00", "20:00")
+    record(client, med, "2030-03-02", "08:05")
+    set_times(client, med, "08:00", "20:00", every=3)
+    record(client, med, "2030-03-01", "09:00")
+    clock.now = at("2030-03-02 08:20")
+    shown = popup(client, "med.20300302.2000")
+    clock.now = at("2030-03-02 20:02")
+    assert send(client, shown, "2030-03-02 20:01") == "ok"
+    assert [e[1:3] for e in written(db)] == [("2030-03-02", "08:05"), ("2030-03-01", "09:00"), ("2030-03-02", "20:01")]
+
+
+def test_pressed_on_the_way_to_another_time_zone(client, clock, db):
+    """Due on the 1st, asked again on the 2nd in Shanghai. The press arrives from Toronto, where
+    it still was the 1st."""
+    clock.now = at("2030-03-01 07:00")
+    med = add_med(client, "药物A")
+    set_times(client, med, "08:00", every=2)
+    clock.now = at("2030-03-02 07:55")
+    shown = popup(client, "med.20300302.0800")
+    clock.now = at("2030-03-02 20:00")
+    assert send(client, shown, "2030-03-02 08:01", headers=TORONTO) == "ok"
+    assert [e[1:3] for e in written(db)] == [("2030-03-01", "19:01")]
+
+
 def test_replaced_settings_do_not_stay_for_ever(client, clock, db):
     a, b = add_med(client, "药物A", "08:00"), add_med(client, "药物B", "08:00")
     set_times(client, b, "22:00", every=2, next="2030-03-02")
-    kept = "SELECT item_id, times, remind_every FROM replaced_reminders WHERE times != '{}'"
+    kept = "SELECT item_id, times, remind_every, remind_from FROM replaced_reminders WHERE times != '{}'"
     since = rows(db, "SELECT since FROM item_reminders")[0][0]
-    assert rows(db, kept) == [(b, json.dumps({"08:00": since}), 1)]
+    assert rows(db, kept) == [(b, json.dumps({"08:00": since}), 1, None)]
     client.delete(f"/api/items/{b}")
     assert [r[0] for r in rows(db, "SELECT item_id FROM replaced_reminders")] == [a]
     conn = sqlite3.connect(db)
-    conn.executemany("INSERT INTO replaced_reminders VALUES ('i_1', '{}', 1, 0, strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?))",
+    conn.executemany("INSERT INTO replaced_reminders VALUES ('i_1', '{}', 1, NULL, 0, strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?))",
                      [("-31 days",), ("-29 days",)])
     conn.commit()
     conn.close()
@@ -286,6 +329,22 @@ def test_every_few_days_and_offline(client, clock, db):
     assert send(client, second, "2030-03-03 08:10", key="k2") == "ok"
     assert send(client, night, "2030-03-03 22:10", key="k3") == "ok"
     assert [e[1:3] for e in written(db)] == [("2030-03-02", "09:00"), ("2030-03-03", "08:10"), ("2030-03-03", "22:10")]
+
+
+def test_every_few_days_and_an_old_popup_on_another_computer(client, clock, db):
+    """Asked for since the 1st, pressed on the 2nd: that was the dose of the 2nd, whatever a
+    computer that was offline still rings for."""
+    clock.now = at("2030-03-01 12:00")
+    med = add_med(client, "药物A")
+    set_times(client, med, "22:00", every=2)
+    first = popup(client, "med.20300301.2200")
+    clock.now = at("2030-03-02 08:00")
+    second = popup(client, "med.20300302.2200")
+    clock.now = at("2030-03-02 09:00")
+    assert send(client, first, "2030-03-02 09:00") == "ok"
+    clock.now = at("2030-03-02 22:05")
+    assert send(client, second, "2030-03-02 22:01", key="k2") == "ok"
+    assert [e[1:3] for e in written(db)] == [("2030-03-02", "09:00")]
 
 
 def test_every_few_days_and_taken_early_on_the_phone(client, clock, db):
@@ -439,6 +498,21 @@ def test_restored_where_an_older_record_is_gone(client, clock, change):
         client.patch(f"/api/entries/{old['id']}", json={"time": "08:30"})
     r = client.post("/api/import", json=data, params={"restore": "true"})
     assert r.json()["entries"] == 1 and config_item(client, med)["next"] == "2030-03-04"
+
+
+def test_restored_where_a_cup_is_gone(client, clock):
+    """It comes back with the highest id. That says nothing about the dose taken since the backup."""
+    clock.now = at("2030-03-01 08:00")
+    med = add_med(client, "药物A")
+    cup = record(client, "water", "2030-03-01")
+    record(client, med, "2030-03-01", "07:00")
+    set_times(client, med, "22:00", every=2, next="2030-03-01")
+    data = client.get("/api/export.json").json()
+    clock.now = at("2030-03-01 22:10")
+    record(client, med, "2030-03-01", "22:05")
+    client.delete(f"/api/entries/{cup['id']}")
+    assert client.post("/api/import", json=data, params={"restore": "true"}).json()["entries"] == 1
+    assert config_item(client, med)["next"] == "2030-03-03"
 
 
 def test_doses_taken_since_the_backup_count(client, clock, tmp_path):

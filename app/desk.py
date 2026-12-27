@@ -437,15 +437,21 @@ def parse_moment(value: Any, tz: ZoneInfo) -> datetime | None:
     return at if at is not None and 2000 <= at.year < 2100 else None
 
 
-def as_shown(med: Med, day: date, hhmm: str, synced: datetime) -> Med:
-    """A medication, with what was set when this slot's popup was synced, as the popup had it:
-    due that day, at that time. What an earlier popup's button wrote down since the sync was
-    about that dose and does not answer this one."""
-    times = {**med.times, hhmm: LONG_AGO}
+def as_shown(med: Med, day: date, hhmm: str, synced: datetime, tz: ZoneInfo) -> Med:
+    """A medication, with what was set when this slot's popup was synced, for the press on it.
+    What an earlier popup's button wrote down since was about that dose and does not answer
+    this one."""
+    med = replace(med, times={**med.times, hhmm: LONG_AGO})
     pressed = set(med.answered.values())
-    doses = tuple(d for d in med.doses
-                  if d.written < synced or dose_day(d, times) >= day or d.id not in pressed)
-    return replace(med, times=times, doses=doses, start=day)
+    before = tuple(d for d in med.doses if d.written < synced)
+    since = tuple(d for d in med.doses
+                  if d.written >= synced and (d.id not in pressed or dose_day(d, med.times) >= day))
+    then = open_slots(replace(med, doses=before), [day], synced.astimezone(tz).date(), tz)
+    if any(s.time == hhmm for s in then):
+        return replace(med, doses=before + since)
+    # The popup was there, so something is not as it was then: another time zone, a server that
+    # was moved. Due that day all the same, and only what was written down since can answer it.
+    return replace(med, doses=since, start=day)
 
 
 def press(act: dict, meds: Iterable[Med], water: Water | None, tz: ZoneInfo) -> Press:
@@ -471,7 +477,7 @@ def press(act: dict, meds: Iterable[Med], water: Water | None, tz: ZoneInfo) -> 
     rev = read_rev(act.get("rev"))
     group: list = [water] if water else []
     if cls == "med" and rev:
-        group = [as_shown(m, day, hhmm, rev[0]) for m in meds]
+        group = [as_shown(m, day, hhmm, rev[0], tz) for m in meds]
     elif cls == "med":  # a popup from before 0.3.1, or a very long one: as things are now
         group = [m for m in meds if hhmm in m.times and not m.hidden]
     if rev:
