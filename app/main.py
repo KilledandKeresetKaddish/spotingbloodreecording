@@ -17,7 +17,7 @@ import re
 import secrets
 import sqlite3
 from contextlib import asynccontextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
@@ -32,7 +32,7 @@ from . import cycles, desk
 from .db import connect, migrate
 from .seed import DEFAULT_SETTINGS, seed
 
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.0"
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 DAY = timedelta(days=1)
 
@@ -61,8 +61,14 @@ SETTING_RULES: dict[str, tuple[float, float, bool]] = {
     "new_cycle_gap_days": (1, 30, True),
     "prediction_cycles": (1, 24, True),
     "outlier_cycle_days": (35, 180, True),
+    "water_remind": (0, 1, True),
+    "water_every": (30, 720, True),    # minutes after the last cup
+    "water_from": (0, 1439, True),     # minutes after midnight
+    "water_to": (0, 1439, True),
+    "water_goal": (0, 99, True),       # cups a day; 0 = no end
     "onboarded": (0, 1, True),
 }
+WATER_CLOCK = ("water_remind", "water_every", "water_from", "water_to")  # changing one starts the count again
 
 
 # ---------------------------------------------------------------- helpers
@@ -88,6 +94,10 @@ def resolve_today(value: str | None) -> date:
 def utc_now() -> datetime:
     """The server's clock, for reminders. Tests put a fixed one here."""
     return datetime.now(timezone.utc)
+
+
+def utc_text(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def load_settings(conn: sqlite3.Connection) -> dict[str, int | float]:
@@ -137,16 +147,21 @@ def reminder_times(conn: sqlite3.Connection) -> dict[str, list[str]]:
     return out
 
 
-def config_items(conn: sqlite3.Connection) -> list[dict]:
+def config_items(conn: sqlite3.Connection, tz: ZoneInfo) -> list[dict]:
     """Every item as /api/config gives it."""
     counts = dict(conn.execute("SELECT item_id, COUNT(*) FROM entries GROUP BY item_id").fetchall())
-    times = reminder_times(conn)
-    items = [item_dict(r) for r in conn.execute("SELECT * FROM items ORDER BY sort, rowid")]
-    for i in items:
-        i["entries"] = counts.get(i["id"], 0)
-        i["deletable"] = i["role"] not in UNDELETABLE_ROLES
-        i["remindable"] = desk.item_class(i["kind"], i["role"]) is not None
-        i["reminders"] = times.get(i["id"], [])
+    times, due, today = reminder_times(conn), due_days(conn, tz), today_in(tz)
+    items = []
+    for r in conn.execute("SELECT * FROM items ORDER BY sort, rowid"):
+        items.append({
+            **item_dict(r),
+            "entries": counts.get(r["id"], 0),
+            "deletable": r["role"] not in UNDELETABLE_ROLES,
+            "remindable": r["kind"] == "medication",
+            "reminders": times.get(r["id"], []),
+            "every": r["remind_every"],
+            "next": max(due[r["id"]], today).isoformat() if r["id"] in due else None,
+        })
     return items
 
 
@@ -406,6 +421,9 @@ def clean_settings(body: dict[str, Any]) -> dict[str, str]:
 
 
 def save_settings(conn: sqlite3.Connection, clean: dict[str, str]) -> None:
+    before = load_settings(conn)
+    if any(float(clean.get(key, before[key])) != before[key] for key in WATER_CLOCK):
+        clean = {**clean, "water_since": utc_text(utc_now())}
     for key, value in clean.items():
         conn.execute("INSERT INTO settings (key, value) VALUES (?, ?)"
                      " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
@@ -423,65 +441,109 @@ def clean_times(times: list[str]) -> list[str]:
     return sorted(times)
 
 
+def clean_every(every: Any) -> int:
+    if isinstance(every, bool) or not isinstance(every, int) or not 1 <= every <= desk.MAX_EVERY:
+        bad(f"每几天一次，要填 1 到 {desk.MAX_EVERY} 的整数", 422)
+    return every
+
+
 def save_times(conn: sqlite3.Connection, item_id: str, times: list[str]) -> None:
-    """Replace an item's reminder times. A time that was already there keeps the moment
+    """Replace a medication's reminder times. A time that was already there keeps the moment
     it was added; a new one counts from now."""
     marks = ", ".join("?" * len(times))
     conn.execute(f"DELETE FROM item_reminders WHERE item_id = ? AND time NOT IN ({marks})", (item_id, *times))
-    since = utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
+    since = utc_text(utc_now())
     conn.executemany("INSERT OR IGNORE INTO item_reminders (item_id, time, since) VALUES (?, ?, ?)",
                      [(item_id, t, since) for t in times])
 
 
-def desk_items(conn: sqlite3.Connection) -> list[desk.Item]:
-    """The visible items that have reminder times, in the order of the record page."""
-    items: dict[str, desk.Item] = {}
-    for r in conn.execute(
-        "SELECT i.id, i.kind, i.role, r.time, r.since FROM item_reminders r"
-        " JOIN items i ON i.id = r.item_id JOIN categories c ON c.id = i.category_id"
-        " WHERE i.hidden = 0 AND c.hidden = 0 ORDER BY c.sort, c.rowid, i.sort, i.rowid, r.time"
-    ):
-        cls = desk.item_class(r["kind"], r["role"])
-        if cls:
-            item = items.setdefault(r["id"], desk.Item(r["id"], cls, {}))
-            item.times[r["time"]] = datetime.fromisoformat(r["since"])
-    return list(items.values())
+def save_interval(conn: sqlite3.Connection, item_id: str, every: int, start: date) -> None:
+    """Every how many days a medication is taken, and the next day to ask. Only records written
+    after this move that day on."""
+    conn.execute("UPDATE items SET remind_every = ?, remind_from = ?,"
+                 " remind_after = (SELECT COALESCE(MAX(id), 0) FROM entries) WHERE id = ?",
+                 (every, start.isoformat() if every > 1 else None, item_id))
 
 
-def handled_slots(conn: sqlite3.Connection, start: date | None = None) -> desk.Handled:
-    rows = conn.execute("SELECT item_id, date, time FROM reminder_done WHERE date >= ?",
-                        (start.isoformat() if start else "",))
-    return {(r["item_id"], r["date"], r["time"]) for r in rows}
+def today_in(tz: ZoneInfo) -> date:
+    return utc_now().astimezone(tz).date()
 
 
-def cups_on(conn: sqlite3.Connection, d: date) -> int:
-    """How many times water was recorded that day; 0 while the water item is hidden."""
-    return conn.execute(
-        "SELECT COUNT(*) FROM entries e JOIN items i ON i.id = e.item_id JOIN categories c ON c.id = i.category_id"
-        " WHERE i.role = 'water' AND i.hidden = 0 AND c.hidden = 0 AND e.date = ?", (d.isoformat(),)).fetchone()[0]
+def desk_range(tz: ZoneInfo, since: date | None) -> tuple[str, str]:
+    """The dates of the records that reminders look at: from ``since`` (or all of them) to
+    tomorrow, because a flight west can leave today's dated tomorrow. Later is a slip."""
+    return since.isoformat() if since else "2000-01-01", (today_in(tz) + DAY).isoformat()
+
+
+def medications(conn: sqlite3.Connection, tz: ZoneInfo, since: date | None = None,
+                hidden: bool = False) -> list[desk.Med]:
+    """The medications and what decides their reminders, in the order of the record page.
+    ``since`` is the earliest day that will be asked about; without it, any day."""
+    # far enough back to find the last dose of one taken every MAX_EVERY days
+    first, last = desk_range(tz, since and since - (desk.MAX_EVERY + 1) * DAY)
+    times: dict[str, dict[str, datetime]] = {}
+    for r in conn.execute("SELECT item_id, time, since FROM item_reminders"):
+        times.setdefault(r["item_id"], {})[r["time"]] = datetime.fromisoformat(r["since"])
+    answered: dict[str, dict[tuple[date, str], int | None]] = {}
+    for r in conn.execute("SELECT item_id, date, time, entry_id FROM reminder_done WHERE date >= ?", (first,)):
+        answered.setdefault(r["item_id"], {})[date.fromisoformat(r["date"]), r["time"]] = r["entry_id"]
+    doses: dict[str, list[desk.Dose]] = {}
+    for r in conn.execute("SELECT e.id, e.item_id, e.date, e.time FROM entries e JOIN items i ON i.id = e.item_id"
+                          " WHERE i.kind = 'medication' AND e.date BETWEEN ? AND ?", (first, last)):
+        doses.setdefault(r["item_id"], []).append(desk.Dose(r["id"], date.fromisoformat(r["date"]), r["time"]))
+    return [
+        desk.Med(i["id"], i["name"], times.get(i["id"], {}), tuple(doses.get(i["id"], [])), answered.get(i["id"], {}),
+                 i["remind_every"], date.fromisoformat(i["remind_from"]) if i["remind_from"] else None,
+                 i["remind_after"])
+        for i in conn.execute("SELECT i.* FROM items i JOIN categories c ON c.id = i.category_id"
+                              " WHERE i.kind = 'medication' AND (? OR (i.hidden = 0 AND c.hidden = 0))"
+                              " ORDER BY c.sort, c.rowid, i.sort, i.rowid", (hidden,))
+    ]
+
+
+def due_days(conn: sqlite3.Connection, tz: ZoneInfo) -> dict[str, date]:
+    """For each medication taken every few days, the first day to ask again."""
+    return {m.id: desk.next_due(m, tz)[1] for m in medications(conn, tz, today_in(tz), hidden=True) if m.every > 1}
+
+
+def water_state(conn: sqlite3.Connection, tz: ZoneInfo, since: date | None = None) -> desk.Water | None:
+    """How water reminders are set and what was drunk lately. None while the water item is
+    hidden or gone. ``since`` is as above."""
+    item = conn.execute("SELECT i.id FROM items i JOIN categories c ON c.id = i.category_id"
+                        " WHERE i.role = 'water' AND i.hidden = 0 AND c.hidden = 0").fetchone()
+    if item is None:
+        return None
+    settings = load_settings(conn)
+    changed = conn.execute("SELECT value FROM settings WHERE key = 'water_since'").fetchone()
+    first, last = desk_range(tz, since and since - DAY)  # a day more, because the dates of rings are UTC
+    cups = conn.execute("SELECT date, time, created_at FROM entries WHERE item_id = ? AND date BETWEEN ? AND ?",
+                        (item["id"], first, last))
+    answered = conn.execute("SELECT date, time, status, at FROM reminder_done WHERE item_id = ? AND date >= ?",
+                            (item["id"], first)).fetchall()
+
+    def clock(minutes: int) -> str:
+        return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+    return desk.Water(
+        id=item["id"],
+        on=bool(settings["water_remind"]),
+        every=timedelta(minutes=settings["water_every"]),
+        start=clock(settings["water_from"]),
+        stop=clock(settings["water_to"]),
+        goal=settings["water_goal"],
+        since=datetime.fromisoformat(changed["value"]) if changed else datetime.fromtimestamp(0, timezone.utc),
+        cups=tuple(desk.cup(date.fromisoformat(r["date"]), r["time"], datetime.fromisoformat(r["created_at"]), tz)
+                   for r in cups),
+        skips=tuple(datetime.fromisoformat(r["at"]) for r in answered if r["status"] == "skipped"),
+        answered=frozenset(desk.slot_moment(date.fromisoformat(r["date"]), r["time"], timezone.utc) for r in answered),
+    )
 
 
 def insert_entry(conn: sqlite3.Connection, d: date, item_id: str, value: float | None, choice: str | None,
                  text: str | None, time: str | None) -> int:
-    return conn.execute("INSERT INTO entries (date, item_id, value, choice, text, time) VALUES (?, ?, ?, ?, ?, ?)",
-                        (d.isoformat(), item_id, value, choice, text, time)).lastrowid
-
-
-def claim_reminder(conn: sqlite3.Connection, item_id: str, d: date, time: str | None, entry_id: int) -> None:
-    """Tie a new record to the reminder it answers, if there is one."""
-    times = [r["time"] for r in conn.execute("SELECT time FROM item_reminders WHERE item_id = ?", (item_id,))]
-    handled = {(r["date"], r["time"]) for r in conn.execute(
-        "SELECT date, time FROM reminder_done WHERE item_id = ?", (item_id,))}
-    slot = desk.claim(times, handled, d, time)
-    if slot:
-        conn.execute("INSERT INTO reminder_done (item_id, date, time, status, entry_id) VALUES (?, ?, ?, 'taken', ?)",
-                     (item_id, *slot, entry_id))
-
-
-def new_entry_dict(conn: sqlite3.Connection, entry: sqlite3.Row) -> dict:
-    """What POST /api/entries returns: the record and the reminder it settled."""
-    slot = conn.execute("SELECT date, time FROM reminder_done WHERE entry_id = ?", (entry["id"],)).fetchone()
-    return {**entry_dict(entry), "claimed": dict(slot) if slot else None}
+    return conn.execute("INSERT INTO entries (date, item_id, value, choice, text, time, created_at)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (d.isoformat(), item_id, value, choice, text, time, utc_text(utc_now()))).lastrowid
 
 
 def forget_old_keys(conn: sqlite3.Connection) -> None:
@@ -496,17 +558,20 @@ def seen_key(conn: sqlite3.Connection, key: str) -> str | None:
 
 def carry_out(conn: sqlite3.Connection, act: dict, tz: ZoneInfo) -> str:
     """Do what a pressed button asks for. Returns ok, stale or refused."""
-    press = desk.press(act, desk_items(conn), handled_slots(conn), tz)
-    entries: list[int | None] = [None] * len(press.slots)
+    press = desk.press(act, medications(conn, tz), water_state(conn, tz), tz)
+    entries: list[int | None] = [None] * len(press.settled)
     if press.status == "taken":
         settings, time = load_settings(conn), press.at.strftime("%H:%M")
         try:  # the default amount, exactly as one tap on the record page
-            cleaned = [clean_entry(get_item(conn, s.item_id), settings, None, None, None, time) for s in press.slots]
+            cleaned = [clean_entry(get_item(conn, item_id), settings, None, None, None, time)
+                       for item_id, _, _ in press.settled]
         except HTTPException:  # a default amount that cannot be recorded; nothing is written yet
             return "refused"
-        entries = [insert_entry(conn, press.at.date(), s.item_id, *c) for s, c in zip(press.slots, cleaned)]
-    conn.executemany("INSERT INTO reminder_done (item_id, date, time, status, entry_id) VALUES (?, ?, ?, ?, ?)",
-                     [(s.item_id, s.date, s.time, press.status, e) for s, e in zip(press.slots, entries)])
+        entries = [insert_entry(conn, press.at.date(), item_id, *c)
+                   for (item_id, _, _), c in zip(press.settled, cleaned)]
+    conn.executemany("INSERT INTO reminder_done (item_id, date, time, status, entry_id, at) VALUES (?, ?, ?, ?, ?, ?)",
+                     [(item_id, day.isoformat(), hhmm, press.status, entry, utc_text(press.at))
+                      for (item_id, day, hhmm), entry in zip(press.settled, entries)])
     return press.result
 
 
@@ -566,6 +631,8 @@ class PeriodIn(BaseModel):
 
 class RemindersIn(BaseModel):
     times: list[str]
+    every: int | None = None    # days from one dose to the next; left out = as it is
+    next: str | None = None     # the next day to ask, for every > 1; left out = worked out here
 
 
 async def json_or_none(request: Request) -> Any:
@@ -582,6 +649,11 @@ def caller_zone(x_tz: str | None = Header(default=None)) -> ZoneInfo:
     if tz is None:
         bad("tz")
     return tz
+
+
+def page_zone(x_tz: str | None = Header(default=None)) -> ZoneInfo:
+    """The same for the page's own calls. They work without it too, by UTC."""
+    return desk.load_zone(x_tz) or ZoneInfo("UTC")
 
 
 # ---------------------------------------------------------------- app
@@ -625,8 +697,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return {"ok": True, "schema": version, "version": APP_VERSION}
 
     @app.get("/api/config")
-    def config(conn: sqlite3.Connection = Conn):
-        items = config_items(conn)
+    def config(tz: ZoneInfo = Depends(page_zone), conn: sqlite3.Connection = Conn):
+        items = config_items(conn, tz)
         cats = []
         for row in conn.execute("SELECT * FROM categories ORDER BY sort, rowid"):
             c = category_dict(row)
@@ -780,13 +852,25 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return item_dict(get_item(conn, item_id))
 
     @app.put("/api/items/{item_id}/reminders")
-    def put_reminders(item_id: str, body: RemindersIn, conn: sqlite3.Connection = Conn):
+    def put_reminders(item_id: str, body: RemindersIn, tz: ZoneInfo = Depends(page_zone),
+                      conn: sqlite3.Connection = Conn):
         item = get_item(conn, item_id)
-        if desk.item_class(item["kind"], item["role"]) is None:
+        if item["kind"] != "medication":
             bad("这个项目不能设提醒")
-        save_times(conn, item_id, clean_times(body.times))
+        times = clean_times(body.times)
+        every = item["remind_every"] if body.every is None else clean_every(body.every)
+        today = today_in(tz)
+        start = parse_date(body.next, "next") if body.next is not None and every > 1 else None
+        if start and not today <= start <= today + 366 * DAY:
+            bad("「下次」要在今天到一年以内", 422)
+        save_times(conn, item_id, times)
+        if start or every != item["remind_every"]:
+            if start is None:  # counted from the last dose there is, but not in the past
+                med = next(m for m in medications(conn, tz, today, hidden=True) if m.id == item_id)
+                _, start = desk.next_due(replace(med, every=every, start=today, after=0), tz)
+            save_interval(conn, item_id, every, start)
         conn.commit()
-        return next(i for i in config_items(conn) if i["id"] == item_id)
+        return next(i for i in config_items(conn, tz) if i["id"] == item_id)
 
     # -- entries
 
@@ -805,7 +889,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 entry = conn.execute("SELECT * FROM entries WHERE id = ?", (int(seen),)).fetchone()
                 if entry is None:
                     bad("这条记录已经删掉了", 410)
-                return new_entry_dict(conn, entry)
+                return entry_dict(entry)
         d = parse_date(body.date)
         item = get_item(conn, body.item_id)
         value, choice, text, time = clean_entry(item, load_settings(conn), body.value, body.choice,
@@ -820,12 +904,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
                          " WHERE id = ?", (value, choice, text, time, entry_id))
         else:
             entry_id = insert_entry(conn, d, item["id"], value, choice, text, time)
-            if desk.item_class(item["kind"], item["role"]):
-                claim_reminder(conn, item["id"], d, time, entry_id)
         if x_rid is not None:
             conn.execute("INSERT INTO desk_keys (key, result) VALUES (?, ?)", (f"rid:{x_rid}", str(entry_id)))
         conn.commit()
-        return new_entry_dict(conn, get_entry(conn, entry_id))
+        return entry_dict(get_entry(conn, entry_id))
 
     @app.patch("/api/entries/{entry_id}")
     def edit_entry(entry_id: int, body: EntryPatch, conn: sqlite3.Connection = Conn):
@@ -846,7 +928,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         if get_item(conn, entry["item_id"])["kind"] == "switch":
             bad("月经开关请用 PUT /api/days/{date}/period")
         conn.execute("DELETE FROM entries WHERE id = ?", (entry_id,))
-        conn.execute("DELETE FROM reminder_done WHERE entry_id = ?", (entry_id,))  # its reminder waits again
+        conn.execute("DELETE FROM reminder_done WHERE entry_id = ?", (entry_id,))  # its popup is unanswered again
         conn.commit()
         return entry_dict(entry)
 
@@ -855,9 +937,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.get("/api/desk")
     def desk_feed(tz: ZoneInfo = Depends(caller_zone), conn: sqlite3.Connection = Conn):
         """Read-only: the desk asks every few minutes, all day."""
-        now = utc_now()
-        today = now.astimezone(tz).date()
-        data = desk.feed(desk_items(conn), handled_slots(conn, today - DAY), cups_on(conn, today), now, tz)
+        yesterday = today_in(tz) - DAY
+        data = desk.feed(medications(conn, tz, yesterday), water_state(conn, tz, yesterday), utc_now(), tz)
         return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/desk/act")
@@ -966,14 +1047,15 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.get("/api/export.json")
     def export_json(conn: sqlite3.Connection = Conn):
-        times = reminder_times(conn)
+        times, due = reminder_times(conn), due_days(conn, ZoneInfo("UTC"))
         data = {
             "format": EXPORT_FORMAT,
             "version": EXPORT_VERSION,
             "exported_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "settings": load_settings(conn),
             "categories": [category_dict(r) for r in conn.execute("SELECT * FROM categories ORDER BY sort, rowid")],
-            "items": [{**item_dict(r), "reminders": times.get(r["id"], [])}
+            "items": [{**item_dict(r), "reminders": times.get(r["id"], []), "every": r["remind_every"],
+                       "next": due[r["id"]].isoformat() if r["id"] in due else None}
                       for r in conn.execute("SELECT * FROM items ORDER BY category_id, sort, rowid")],
             "entries": [entry_dict(r) for r in conn.execute("SELECT * FROM entries ORDER BY date, id")],
         }
@@ -1006,8 +1088,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def import_json(body: dict[str, Any], restore: bool = False, conn: sqlite3.Connection = Conn):
         """Merge an export file: new categories and items are added, identical entries skipped,
         strip markers kept while there is room. restore=true (bringing a backup back) also
-        applies the file's settings, names, order, hidden flags and reminder times to what
-        already exists. Imported records never settle a reminder."""
+        applies the file's settings, names, order, hidden flags and reminders to what already
+        exists."""
         if body.get("format") != EXPORT_FORMAT or body.get("version") != EXPORT_VERSION:
             bad(f"需要 {EXPORT_FORMAT} v{EXPORT_VERSION} 格式的文件", 422)
         added = {"categories": 0, "items": 0, "entries": 0, "skipped": 0, "missing_item": 0}
@@ -1057,10 +1139,12 @@ def create_app(db_path: str | None = None) -> FastAPI:
                         if i.get("options"):
                             conn.execute("UPDATE items SET options = ? WHERE id = ?",
                                          (clean_options(kind, i["options"]), item_id))
-                if (row is None or restore) and i.get("reminders") is not None:  # exports before 0.2 have none
-                    item = get_item(conn, item_id)
-                    if desk.item_class(item["kind"], item["role"]):
+                if (row is None or restore) and get_item(conn, item_id)["kind"] == "medication":
+                    if i.get("reminders") is not None:  # exports before 0.2 have none
                         save_times(conn, item_id, clean_times(i["reminders"]))
+                    if i.get("every") is not None:  # before 0.3 neither
+                        save_interval(conn, item_id, clean_every(i["every"]),
+                                      parse_date(i["next"], "items.next") if i.get("next") else utc_now().date())
             if restore:
                 conn.execute("UPDATE items SET on_strip = 0")
             pinned = conn.execute("SELECT COUNT(*) FROM items WHERE on_strip = 1").fetchone()[0]
