@@ -498,10 +498,8 @@ def restore_intervals(conn: sqlite3.Connection, intervals: dict[str, tuple[int, 
     turns the ids of its entries in the file into the ones here."""
     for item_id, (every, start, limit) in intervals.items():
         mine = ids.get(item_id, {})
-        before = max((new for old, new in mine.items() if old <= limit), default=0)
-        # one from before that was changed here comes back next to it, with the highest id: the later ones still count
-        later = min((new for old, new in mine.items() if old > limit), default=math.inf)
-        save_interval(conn, item_id, every, start, min(before, later - 1))
+        later = [new for old, new in mine.items() if old > limit]
+        save_interval(conn, item_id, every, start, min(later) - 1 if later else max(mine.values(), default=0))
     # doses taken here since the backup was made count as well, although their ids can be older
     for med in medications(conn, ZoneInfo("UTC"), utc_now().date(), hidden=True):
         if med.id in intervals and med.every > 1:

@@ -3,7 +3,7 @@ More cases next to test_healthy_pr8_review.py. All names and dates are made up."
 
 import json
 import sqlite3
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -88,12 +88,19 @@ def test_a_popup_that_fits_nothing_that_is_known(client, clock, db, tmp_path):
     med = add_med(client, "药物A", "08:00", "22:00")
     record(client, med, "2030-03-01", "08:05")
     clock.now = at("2030-03-01 09:00")
-    shown = popup(client, "med.20300301.2200")
+    shown, morning = (popup(client, i) for i in ("med.20300301.2200", "med.20300302.0800"))
     data = client.get("/api/export.json").json()
     c = restored(tmp_path, {**data, "items": [{**i, "reminders": ["22:00"]} if i["id"] == med else i for i in data["items"]]})
     clock.now = at("2030-03-01 22:30")
     assert send(c, shown, "2030-03-01 22:01") == "ok"
     assert [e["time"] for e in c.get("/api/days/2030-03-01").json()["entries"]] == ["08:05", "22:01"]
+    # 08:00 is not known there at all, and by the next file not even the day
+    assert send(c, morning, "2030-03-02 08:01", key="k2") == "ok"
+    assert [e["time"] for e in c.get("/api/days/2030-03-02").json()["entries"]] == ["08:01"]
+    c = restored(tmp_path, {**data, "entries": [], "items": [
+        {**i, "every": 3, "next": "2030-03-09", "next_set": "2030-03-09"} if i["id"] == med else i for i in data["items"]]}, "other")
+    assert send(c, shown, "2030-03-01 22:01") == "ok"
+    assert [e["time"] for e in c.get("/api/days/2030-03-01").json()["entries"]] == ["22:01"]
 
 
 def test_a_press_for_something_that_was_deleted(client, two, db):
@@ -288,17 +295,42 @@ def test_the_evening_of_a_day_it_was_taken(client, clock, db):
     assert [e[1:3] for e in written(db)] == [("2030-03-02", "08:05"), ("2030-03-01", "09:00"), ("2030-03-02", "20:01")]
 
 
-def test_pressed_on_the_way_to_another_time_zone(client, clock, db):
-    """Due on the 1st, asked again on the 2nd in Shanghai. The press arrives from Toronto, where
-    it still was the 1st."""
+@pytest.mark.parametrize("again", [True, False])
+def test_pressed_on_the_way_to_another_time_zone(client, clock, db, again):
+    """Every two days from the 1st. Pressed in Shanghai on the 2nd (asked again) or on the 3rd;
+    it arrives from Toronto, where it still was the day before."""
     clock.now = at("2030-03-01 07:00")
     med = add_med(client, "药物A")
     set_times(client, med, "08:00", every=2)
-    clock.now = at("2030-03-02 07:55")
-    shown = popup(client, "med.20300302.0800")
-    clock.now = at("2030-03-02 20:00")
-    assert send(client, shown, "2030-03-02 08:01", headers=TORONTO) == "ok"
-    assert [e[1:3] for e in written(db)] == [("2030-03-01", "19:01")]
+    if again:
+        clock.now = at("2030-03-02 07:55")
+    day = "02" if again else "03"
+    shown = popup(client, f"med.203003{day}.0800")
+    clock.now = at(f"2030-03-{day} 20:00")
+    # the desk may write the moment it was due in any zone
+    shown["at"] = at(f"2030-03-{day} 08:00").astimezone(timezone.utc).isoformat()
+    assert send(client, shown, f"2030-03-{day} 08:01", headers=TORONTO) == "ok"
+    assert [e[1:3] for e in written(db)] == [("2030-03-01" if again else "2030-03-02", "19:01")]
+
+
+@pytest.mark.parametrize("headers", [SHANGHAI, TORONTO])
+def test_what_was_taken_before_the_flight(client, clock, db, headers):
+    """Pressed in Shanghai a minute after 13:00 was recorded there, and pressed before that. By
+    the clock in Toronto, where it arrives, neither was after it."""
+    clock.now = at("2030-03-01 07:00")
+    med = add_med(client, "药物A", "08:00", "13:00")
+    shown = popup(client, "med.20300301.0800")
+    clock.now = at("2030-03-01 13:10")
+    record(client, med, "2030-03-01", "13:05")  # nothing in the morning: 08:00 is over and not asked for
+    clock.now = at("2030-03-02 09:00")
+    assert send(client, shown, "2030-03-01 13:06", headers=headers) == "ok" and len(written(db)) == 1
+    assert send(client, shown, "2030-03-01 08:01", headers=headers, key="k2") == "ok" and len(written(db)) == 2
+
+
+@pytest.mark.parametrize("due", [None, "13:00", "2031-01-01T00:00:00Z", 5])
+def test_a_press_without_a_moment_it_was_due(client, two, db, due):
+    a, b, shown = two
+    assert send(client, {**shown, "at": due}, "2030-03-01 13:01") == "ok" and [e[0] for e in written(db)] == [a, b]
 
 
 def test_replaced_settings_do_not_stay_for_ever(client, clock, db):
@@ -498,6 +530,17 @@ def test_restored_where_an_older_record_is_gone(client, clock, change):
         client.patch(f"/api/entries/{old['id']}", json={"time": "08:30"})
     r = client.post("/api/import", json=data, params={"restore": "true"})
     assert r.json()["entries"] == 1 and config_item(client, med)["next"] == "2030-03-04"
+
+
+def test_a_dose_that_was_written_down_late(client, clock, tmp_path):
+    """The export is by date. What counts from 「下次」 on goes by the order of writing."""
+    clock.now = at("2030-03-01 08:00")
+    med = add_med(client, "药物A")
+    record(client, med, "2030-02-28", "22:00")
+    set_times(client, med, "22:00", every=3, next="2030-03-01")
+    record(client, med, "2030-02-20", "22:00")
+    c = restored(tmp_path, client.get("/api/export.json").json())
+    assert config_item(client, med)["next"] == config_item(c, med)["next"] == "2030-03-01"
 
 
 def test_a_deleted_record_goes_back_where_it_was(client, clock):

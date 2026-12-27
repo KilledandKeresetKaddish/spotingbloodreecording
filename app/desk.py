@@ -437,7 +437,14 @@ def parse_moment(value: Any, tz: ZoneInfo) -> datetime | None:
     return at if at is not None and 2000 <= at.year < 2100 else None
 
 
-def as_shown(med: Med, day: date, hhmm: str, synced: datetime, tz: ZoneInfo) -> Med:
+def zone_of(day: date, hhmm: str, due: datetime | None, tz: ZoneInfo) -> tzinfo:
+    """Where the computer was when a medication's popup was synced: its id says what the clocks
+    there showed at the moment it was due. The press can arrive from somewhere else."""
+    ahead = wall(day, hhmm) - due.replace(tzinfo=None) if due else None
+    return timezone(ahead) if ahead is not None and abs(ahead) <= timedelta(hours=14) else tz
+
+
+def as_shown(med: Med, day: date, hhmm: str, synced: datetime, tz: tzinfo) -> Med:
     """A medication, with what was set when this slot's popup was synced, for the press on it.
     What an earlier popup's button wrote down since was about that dose and does not answer
     this one."""
@@ -446,11 +453,10 @@ def as_shown(med: Med, day: date, hhmm: str, synced: datetime, tz: ZoneInfo) -> 
     before = tuple(d for d in med.doses if d.written < synced)
     since = tuple(d for d in med.doses
                   if d.written >= synced and (d.id not in pressed or dose_day(d, med.times) >= day))
-    then = open_slots(replace(med, doses=before), [day], synced.astimezone(tz).date(), tz)
-    if any(s.time == hhmm for s in then):
+    if any(s.time == hhmm for s in open_slots(replace(med, doses=before), [day], day, tz)):
         return replace(med, doses=before + since)
-    # The popup was there, so something is not as it was then: another time zone, a server that
-    # was moved. Due that day all the same, and only what was written down since can answer it.
+    # The popup was there, so what was set then is not known here: a server that was set up from
+    # another file. Due that day all the same, and only what was written since can answer it.
     return replace(med, doses=since, start=day)
 
 
@@ -475,9 +481,10 @@ def press(act: dict, meds: Iterable[Med], water: Water | None, tz: ZoneInfo) -> 
     if at is None:
         return Press("refused")
     rev = read_rev(act.get("rev"))
+    there = zone_of(day, hhmm, parse_moment(act.get("due"), timezone.utc), tz)
     group: list = [water] if water else []
     if cls == "med" and rev:
-        group = [as_shown(m, day, hhmm, rev[0], tz) for m in meds]
+        group = [as_shown(m, day, hhmm, rev[0], there) for m in meds]
     elif cls == "med":  # a popup from before 0.3.1, or a very long one: as things are now
         group = [m for m in meds if hhmm in m.times and not m.hidden]
     if rev:
@@ -487,8 +494,8 @@ def press(act: dict, meds: Iterable[Med], water: Water | None, tz: ZoneInfo) -> 
     if action in ("pick", "ok"):  # seen, nothing recorded: the group keeps waiting
         return Press("ok")
     if cls == "med":  # as things stood when it was pressed, not after later doses
-        settled = [s.med for m in group for s in open_slots(m, [day], at.date(), tz, at.replace(tzinfo=None))
-                   if s.time == hhmm]
+        clock = at.astimezone(there).replace(tzinfo=None)
+        settled = [s.med for m in group for s in open_slots(m, [day], clock.date(), there, clock) if s.time == hhmm]
     else:
         # a cup written down since the popup came has already answered it
         ring = slot_moment(day, hhmm, timezone.utc)
