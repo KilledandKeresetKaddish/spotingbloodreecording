@@ -254,6 +254,19 @@ def test_a_late_press_and_a_skip_of_another_day(client, clock, db):
     assert written(db) == [(a, "2030-03-01", "22:05", 1.0)]
 
 
+def test_a_late_press_and_a_skip_of_the_same_day(client, clock, db):
+    """「不吃」 at 08:00, so the next dose is the one of 13:00, also for a popup that was synced before."""
+    clock.now = at("2030-03-01 07:00")
+    a = add_med(client, "药物A", "08:00", "13:00")
+    clock.now = at("2030-03-01 09:00")
+    shown = popup(client, "med.20300301.1300")
+    skip(client, a, "med.20300301.0800")
+    clock.now = at("2030-03-01 10:00")
+    record(client, a, "2030-03-01", "10:00")
+    assert "med.20300301.1300" not in bodies(client)
+    assert send(client, shown, "2030-03-01 13:01") == "ok" and len(written(db)) == 1
+
+
 def test_a_skip_survives_a_restore(client, clock, tmp_path):
     clock.now = at("2030-03-01 08:00")
     remind_water(client)

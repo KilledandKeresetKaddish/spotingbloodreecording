@@ -446,22 +446,28 @@ def parse_moment(value: Any, tz: ZoneInfo) -> datetime | None:
     return at if at is not None and 2000 <= at.year < 2100 else None
 
 
-def as_shown(med: Med, day: date, hhmm: str, synced: datetime) -> Med:
-    """A medication as the popup for this slot had it: due that day, at that time, whatever was
-    set since. It was right when it was synced, so only a record written after that can have
-    answered it; one that an earlier popup's button wrote was about that dose, and a 「不吃」
-    was only about its own."""
-    times = {**med.times, hhmm: LONG_AGO}
-    pressed = set(med.answered.values())
-    doses = tuple(d for d in med.doses
-                  if d.written >= synced and (dose_day(d, times) >= day or d.id not in pressed))
-    answered = {slot: entry for slot, entry in med.answered.items() if entry is not None or slot == (day, hhmm)}
-    return replace(med, times=times, doses=doses, answered=answered, start=day, after=0)
+def as_shown(med: Med, day: date, hhmm: str, synced: datetime, tz: ZoneInfo) -> Med:
+    """A medication, with what was set when this slot's popup was synced, for the press on it.
+    What an earlier popup's button wrote down since was about that dose and does not answer
+    this one, nor does a 「不吃」 of another day."""
+    answered = {slot: entry for slot, entry in med.answered.items() if entry is not None or slot[0] == day}
+    med = replace(med, times={**med.times, hhmm: LONG_AGO}, answered=answered)
+    pressed = set(answered.values())
+    before = tuple(d for d in med.doses if d.written < synced)
+    since = tuple(d for d in med.doses
+                  if d.written >= synced and (d.id not in pressed or dose_day(d, med.times) >= day))
+    then = open_slots(replace(med, doses=before), [day], synced.astimezone(tz).date(), tz)
+    if any(s.time == hhmm for s in then):
+        return replace(med, doses=before + since)
+    # The popup was there, so something is not as it was then: another time zone, a server that
+    # was moved. Due that day all the same, and only what was written down since can answer it.
+    return replace(med, doses=since, start=day)
 
 
 def press(act: dict, meds: Iterable[Med], water: Water | None, tz: ZoneInfo) -> Press:
     """What one pressed button means. The order of the checks is the spec's table.
-    ``meds`` are all of them, ``water`` is None while it is hidden.
+    ``meds`` are all of them, as they were set when the popup was synced; ``water`` is None
+    while it is hidden.
 
     A press can arrive days later, after changes made elsewhere. The popup's rev says what
     was confirmed, so exactly that is recorded: nothing more, nothing less, and as much.
@@ -481,7 +487,7 @@ def press(act: dict, meds: Iterable[Med], water: Water | None, tz: ZoneInfo) -> 
     rev = read_rev(act.get("rev"))
     group: list = [water] if water else []
     if cls == "med" and rev:
-        group = [as_shown(m, day, hhmm, rev[0]) for m in meds]
+        group = [as_shown(m, day, hhmm, rev[0], tz) for m in meds]
     elif cls == "med":  # a popup from before 0.3.1, or a very long one: as things are now
         group = [m for m in meds if hhmm in m.times and not m.hidden]
     if rev:
