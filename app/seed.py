@@ -14,6 +14,11 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "new_cycle_gap_days": "7",      # 离上一个月经日超过这么多天，才算新周期
     "prediction_cycles": "6",       # 预测用最近几个完整周期
     "outlier_cycle_days": "60",     # 超过这么多天的周期不算进预测
+    "water_remind": "0",            # 提醒喝水：1 是开
+    "water_every": "120",           # 离上一杯满多少分钟就响
+    "water_from": "600",            # 几点以后才响，从 0 点数起的分钟
+    "water_to": "1320",             # 几点以后不响；不晚于 water_from 就是第二天的
+    "water_goal": "0",              # 一天喝够几杯就停，0 是不停
     "onboarded": "0",
 }
 

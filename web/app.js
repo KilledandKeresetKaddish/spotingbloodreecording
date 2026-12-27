@@ -29,6 +29,9 @@ const nowTime = () => { const d = new Date(); return `${pad(d.getHours())}:${pad
 const md = (s) => { const d = parse(s); return `${d.getMonth() + 1}月${d.getDate()}日`; };
 const mdw = (s) => `${md(s)} ${WEEKDAY[parse(s).getDay()]}`;
 const isDate = (s) => /^\d{4}-\d{2}-\d{2}$/.test(s || '');
+const dayName = (s) => ({ [today()]: '今天', [addDays(today(), 1)]: '明天', [addDays(today(), 2)]: '后天' })[s] || WEEKDAY[parse(s).getDay()];
+const clock = (min) => `${pad(Math.floor(min / 60))}:${pad(min % 60)}`; // minutes after midnight, and back
+const minutes = (hhmm) => Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3, 5));
 
 function rangeText(a, b) {
   if (a === b) return md(a);
@@ -90,7 +93,8 @@ async function api(path, { method = 'GET', body, query } = {}) {
   if (query) for (const [k, v] of Object.entries(query)) if (v != null) url.searchParams.set(k, v);
   const res = await fetch(url, {
     method,
-    headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+    // reminders are worked out in this computer's (or phone's) time zone
+    headers: { 'X-Tz': Intl.DateTimeFormat().resolvedOptions().timeZone, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
     body: body === undefined ? undefined : JSON.stringify(body),
     credentials: 'same-origin',
   });
@@ -731,6 +735,10 @@ function resultSheet(item, date, entry, list, preset) {
 
 // -- medication
 
+// The time a dose gets by itself. Written down on another day's page it gets none: the clock
+// says when it was written down, not when it was taken, and reminders count from these times.
+const takenAt = (date) => (date === today() ? nowTime() : null);
+
 function medRow(items, date, entries) {
   const chips = h('div', { class: 'chips' }, items.map((item) => {
     const doses = entries[item.id] || [];
@@ -739,7 +747,7 @@ function medRow(items, date, entries) {
       item.name, doses.length ? h('small', {}, `${num(total)}${item.unit || ''}${doses.length > 1 ? ` · ${doses.length} 次` : ''}`) : null);
     return pressable(chip, {
       tap: () => {
-        if (!doses.length) return act(`已记录 · ${item.name}`, () => addEntry({ date, item_id: item.id, time: nowTime() }), (made) => deleteEntry(made.id));
+        if (!doses.length) return act(`已记录 · ${item.name}`, () => addEntry({ date, item_id: item.id, time: takenAt(date) }), (made) => deleteEntry(made.id));
         if (doses.length === 1) return act(`已取消 · ${item.name}`, () => deleteEntry(doses[0].id), () => addEntry(entryBody(doses[0])));
         return amountSheet(item, date, null, doses);
       },
@@ -749,7 +757,8 @@ function medRow(items, date, entries) {
   const lines = items.flatMap((item) => (entries[item.id] || []).map((e) => h('button', {
     type: 'button', class: 'entry-line', onclick: () => amountSheet(item, date, e, entries[item.id]),
   }, h('span', {}, `${e.time || '—'} · ${item.name} ${num(e.value)}${item.unit || ''}`), e.text ? h('span', { class: 'meta' }, e.text) : null)));
-  return h('div', { class: 'block' }, chips, entryList(lines), h('span', { class: 'hint' }, '点一下记默认量和当前时间，长按改量和时间'));
+  return h('div', { class: 'block' }, chips, entryList(lines),
+    h('span', { class: 'hint' }, `点一下记默认量${takenAt(date) ? '和当前时间' : ''}，长按改量和时间`));
 }
 
 // medication doses and water: amount + time + note, several per day
@@ -762,7 +771,7 @@ function amountSheet(item, date, entry, list) {
     const quick = water ? h('div', { class: 'chips' }, [250, 330, 500].map((ml) => h('button', {
       type: 'button', class: 'chip on-bg', onclick: () => { amount.value = String(ml); },
     }, `${ml} ml`))) : null;
-    const time = h('input', { id: 'sheet-time', class: 'field', type: 'time', value: entry ? (entry.time || '') : (water ? '' : nowTime()) });
+    const time = h('input', { id: 'sheet-time', class: 'field', type: 'time', value: entry ? (entry.time || '') : ((!water && takenAt(date)) || '') });
     const note = h('textarea', { id: 'sheet-note', class: 'field', rows: 2, maxlength: 4000, value: entry?.text || '' });
     const others = (list || []).filter((e) => !entry || e.id !== entry.id);
     add(body,
@@ -1057,7 +1066,7 @@ function categoryEditor() {
       }, c.hidden ? '显示' : '隐藏'));
     const items = c.items.map((it, k) => h('div', { class: `item-row${it.hidden ? ' is-hidden' : ''}` },
       h('button', { type: 'button', class: 'grow', onclick: () => itemSheet(c, it) }, it.name, h('span', { class: 'kind' }, KIND_NAMES[it.kind] || '开关'),
-        it.reminders.length ? h('span', { class: 'kind times' }, it.reminders.join(' ')) : null),
+        reminderText(it) ? h('span', { class: 'kind times' }, reminderText(it)) : null),
       h('button', { type: 'button', class: 'mini', 'aria-label': `${it.name} 上移`, disabled: k === 0, onclick: () => moveItem(k, -1) }, icon('up', 16)),
       h('button', { type: 'button', class: 'mini', 'aria-label': `${it.name} 下移`, disabled: k === c.items.length - 1, onclick: () => moveItem(k, 1) }, icon('down', 16)),
       ['period', 'flow'].includes(it.role) ? null : h('button', {
@@ -1100,44 +1109,161 @@ function deleteItem(item, save) {
   });
 }
 
-// daily reminder times of one item. Every change is saved at once; 完成 is not needed for it
-const MAX_REMINDER_TIMES = 6;
+// -- reminders. They are saved as they are changed; 完成 is not needed for them
 
+const MAX_REMINDER_TIMES = 6;
+const everyText = (n) => (n === 1 ? '每天' : n === 2 ? '隔天' : `每 ${n} 天`);
+
+// what the settings list says after an item's name
+function reminderText(item) {
+  if (item.role === 'water') return settings().water_remind ? `每 ${num(settings().water_every / 60)} 小时` : '';
+  if (!item.reminders.length) return '';
+  return [...(item.every > 1 ? [everyText(item.every)] : []), ...item.reminders].join(' ');
+}
+
+// Fields that save by themselves, a moment after the last change: a time or date field reports
+// every digit that is typed. Closing the sheet or leaving the page saves at once.
+function autosave(run, note) {
+  let timer = null;
+  let change = {};
+  const flush = () => {
+    clearTimeout(timer);
+    if (!Object.keys(change).length) return;
+    const body = change;
+    change = {};
+    track(run(body).catch((e) => { note.textContent = e.message; }));
+  };
+  $sheet.addEventListener('close', flush, { once: true });
+  return (input, key, read) => input.addEventListener('input', () => {
+    clearTimeout(timer);
+    if (input.validity.valid) change[key] = read(input.value);
+    else delete change[key];
+    flushers.add(flush);
+    timer = setTimeout(() => { note.textContent = input.validationMessage; flush(); }, 700);
+  });
+}
+
+// a value that came back from the server, unless it is being typed in right now
+const refill = (input, value) => { if (document.activeElement !== input) input.value = value; };
+
+// a medication: its times, how many days apart, and the next day
 function reminderGroup(item) {
   const note = h('p', { class: 'error', role: 'alert' });
-  const row = h('div', { class: 'chips' });
-  const lock = (on) => row.querySelectorAll('button, input').forEach((el) => { el.disabled = on; });
-  const put = async (next) => {
+  const times = h('div', { class: 'chips' });
+  const seg = h('div', { class: 'seg three', role: 'group', 'aria-label': '几天吃一次' });
+  const every = h('input', { id: 'sheet-every', class: 'field num', type: 'number', inputmode: 'numeric', min: 3, max: 99, step: 1, required: true }); // 1 and 2 have a button
+  const next = h('input', { id: 'sheet-next', class: 'field', type: 'date', min: today(), required: true });
+  const nextDay = h('span', { class: 'hint' });
+  const everyRow = h('div', { class: 'inline' }, h('label', { for: 'sheet-every' }, '每'), every, '天吃一次');
+  const nextRow = h('div', { class: 'block' },
+    h('div', { class: 'inline' }, h('label', { for: 'sheet-next' }, '下次'), next, nextDay),
+    h('span', { class: 'hint' }, '哪天真的吃了，就从那天往后数。到了日子没记，第二天会再提醒。'));
+
+  const save = async (change) => {
+    const saved = await api(`api/items/${item.id}/reminders`, { method: 'PUT', body: { times: item.reminders, ...change } });
+    Object.assign(item, { reminders: saved.reminders, every: saved.every, next: saved.next }); // so opening this sheet again starts from here
+    paint();
+    render(); // the list behind the sheet shows them too
+  };
+  const watch = autosave(save, note);
+  watch(every, 'every', Number);
+  watch(next, 'next', String);
+
+  const put = async (change) => { // from a button: straight away, one at a time
+    const controls = [...times.querySelectorAll('button, input'), ...seg.children];
     note.textContent = '';
-    lock(true); // one change at a time
+    controls.forEach((el) => { el.disabled = true; });
     try {
-      const saved = await api(`api/items/${item.id}/reminders`, { method: 'PUT', body: { times: next } });
-      item.reminders = saved.reminders; // so opening this sheet again starts from here
-      paint();
-      render(); // the list behind the sheet shows the times too
+      await save(change);
     } catch (e) {
       note.textContent = e.message;
-      lock(false); // what was typed is still there to try again
+      controls.forEach((el) => { el.disabled = false; }); // what was typed is still there to try again
     }
   };
-  const paint = () => {
-    const times = item.reminders;
-    const full = times.length >= MAX_REMINDER_TIMES;
+  const paintTimes = (list) => {
     const input = h('input', { id: 'sheet-reminder', class: 'field', type: 'time' });
     const addTime = () => {
       if (!input.value) input.focus();
-      else if (times.includes(input.value)) note.textContent = '这个钟点已经有了';
-      else put([...times, input.value]);
+      else if (list.includes(input.value)) note.textContent = '这个钟点已经有了';
+      else put({ times: [...list, input.value] });
     };
-    row.replaceChildren(
-      ...times.map((t) => h('span', { class: 'chip on-bg time-chip' }, t,
-        h('button', { type: 'button', 'aria-label': `去掉 ${t}`, onclick: () => put(times.filter((x) => x !== t)) }, '×'))),
-      full ? h('span', { class: 'hint' }, `最多 ${MAX_REMINDER_TIMES} 个`)
+    times.replaceChildren(
+      ...list.map((t) => h('span', { class: 'chip on-bg time-chip' }, t,
+        h('button', { type: 'button', 'aria-label': `去掉 ${t}`, onclick: () => put({ times: list.filter((x) => x !== t) }) }, '×'))),
+      list.length >= MAX_REMINDER_TIMES ? h('span', { class: 'hint' }, `最多 ${MAX_REMINDER_TIMES} 个`)
         : h('span', { class: 'time-new' }, input, h('button', { type: 'button', class: 'chip dashed', onclick: addTime }, '＋ 加上')));
   };
+  let shown = null;
+  const paint = () => {
+    const list = item.reminders;
+    if (shown !== list.join()) paintTimes(list); // not after every other change: a time may be half typed
+    shown = list.join();
+    times.querySelectorAll('button, input').forEach((el) => { el.disabled = false; });
+    const pick = (label, n, on) => h('button', { type: 'button', 'aria-pressed': String(on), onclick: () => on || put({ every: n }) }, label);
+    seg.replaceChildren(pick('每天', 1, item.every === 1), pick('隔天', 2, item.every === 2), pick('每几天', 3, item.every > 2));
+    seg.hidden = !list.length && item.every === 1; // nothing to repeat yet
+    everyRow.hidden = item.every < 3;
+    nextRow.hidden = item.every === 1;
+    refill(every, item.every);
+    if (item.next) {
+      refill(next, item.next);
+      nextDay.textContent = dayName(item.next);
+    }
+  };
   paint();
-  return h('div', { class: 'field-group' }, h('label', { for: 'sheet-reminder' }, '每天提醒'), row, note,
+  return h('div', { class: 'field-group' }, h('label', { for: 'sheet-reminder' }, '提醒'), times, seg, everyRow, nextRow, note,
     h('span', { class: 'hint' }, '到点时在小修桌面上弹提醒。按电脑当时所在的时区算'));
+}
+
+// water: so many hours after the last cup, between two times, until there were enough
+function waterGroup(item) {
+  const note = h('p', { class: 'error', role: 'alert' });
+  const onOff = h('button', { type: 'button', class: 'switch rose', role: 'switch', 'aria-label': '提醒喝水' },
+    h('span', { class: 'track' }, h('span', { class: 'knob' })));
+  const every = h('input', { id: 'water-every', class: 'field num', type: 'number', inputmode: 'decimal', min: 0.5, max: 12, step: 0.5, required: true });
+  const from = h('input', { id: 'water-from', class: 'field', type: 'time', required: true });
+  const to = h('input', { id: 'water-to', class: 'field', type: 'time', required: true });
+  const goal = h('input', { id: 'water-goal', class: 'field num', type: 'number', inputmode: 'numeric', min: 1, max: 99, step: 1 });
+  const overnight = h('span', { class: 'hint' });
+  const enough = h('span', { class: 'hint' });
+  const rows = h('div', { class: 'block' },
+    h('div', { class: 'inline' }, h('label', { for: 'water-every' }, '离上一杯满'), every, '小时就响'),
+    h('div', { class: 'inline' }, h('label', { for: 'water-from' }, '从'), from, h('label', { for: 'water-to' }, '到'), to, overnight),
+    h('div', { class: 'inline' }, h('label', { for: 'water-goal' }, '一天喝够'), goal, '杯就停', enough),
+    h('span', { class: 'hint' }, '一直没喝，就每隔这么久再响一次。在弹窗上按「跳过」，从那一刻重新数。'));
+
+  const save = async (change) => {
+    state.config.settings = await api('api/settings', { method: 'PUT', body: change });
+    paint();
+    render();
+  };
+  const watch = autosave(save, note);
+  watch(every, 'water_every', (v) => Math.round(Number(v) * 60));
+  watch(from, 'water_from', minutes);
+  watch(to, 'water_to', minutes);
+  watch(goal, 'water_goal', Number); // empty is 0: no end
+  onOff.addEventListener('click', async () => {
+    note.textContent = '';
+    onOff.disabled = true;
+    try { await save({ water_remind: settings().water_remind ? 0 : 1 }); } catch (e) { note.textContent = e.message; }
+    onOff.disabled = false;
+  });
+
+  const paint = () => {
+    const s = settings();
+    onOff.setAttribute('aria-checked', String(!!s.water_remind));
+    rows.hidden = !s.water_remind;
+    refill(every, num(s.water_every / 60));
+    refill(from, clock(s.water_from));
+    refill(to, clock(s.water_to));
+    refill(goal, s.water_goal || '');
+    overnight.textContent = s.water_to <= s.water_from ? '第二天' : '';
+    enough.textContent = s.water_goal ? `${num(s.water_goal * (item.default_value || s.cup_ml))} ml` : '空着就不停';
+  };
+  paint();
+  return h('div', { class: 'field-group' },
+    h('div', { class: 'block-head', style: 'align-items:center' }, h('span', { class: 'lbl' }, '提醒喝水'), onOff), rows, note,
+    h('span', { class: 'hint' }, '在小修桌面上弹提醒。按电脑当时所在的时区算'));
 }
 
 function itemSheet(cat, item) {
@@ -1163,7 +1289,7 @@ function itemSheet(cat, item) {
     add(body,
       group('名字', name, 'sheet-name'),
       group('类型', kind, 'sheet-kind', item ? '类型建好后不能改' : '勾选=点一下打勾；药物=量+时间，一天可以多次；等级=1–4 级；结果=阴/阳这类'),
-      unitGroup, amountGroup, item?.remindable ? reminderGroup(item) : null, optionsGroup,
+      unitGroup, amountGroup, item?.remindable ? reminderGroup(item) : item?.role === 'water' ? waterGroup(item) : null, optionsGroup,
       item && !item.deletable ? h('span', { class: 'hint' }, '这个是算周期用的，可以改名、排序，不能删除。') : null,
       item && item.deletable && item.entries ? h('span', { class: 'hint' }, `已经有 ${item.entries} 条记录`) : null,
       err,

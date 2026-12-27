@@ -141,6 +141,7 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; color: var(--h1); letter-spac
 .switch .knob { position: absolute; top: 3px; left: 3px; width: 26px; height: 26px; border-radius: 13px; background: var(--ink); transition: left 0.15s; }
 .switch[aria-checked="true"] .track { background: var(--period); }
 .switch[aria-checked="true"] .knob { left: 23px; }
+.switch.rose[aria-checked="true"] .track { background: var(--rose); }
 
 .measures { background: var(--surface); border: 1px solid var(--rose-border); border-radius: 12px; padding: 4px 14px; display: flex; flex-direction: column; }
 .measure { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 56px; border-bottom: 1px solid var(--surface-2); }
@@ -223,7 +224,10 @@ textarea.field { height: auto; padding: 10px 12px; line-height: 1.5; resize: ver
 .time-chip button:hover { color: var(--rose-hover); }
 .time-new { display: inline-flex; gap: 8px; }
 .field-group > .error:empty { display: none; }
+.inline { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 15px; }
+.inline .field.num { width: 76px; }
 .seg { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; padding: 4px; border-radius: 14px; background: var(--bg); }
+.seg.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .seg button { min-height: 44px; border: none; border-radius: 10px; background: transparent; color: var(--muted); font-size: 15px; }
 .seg button[aria-pressed="true"] { background: var(--surface-2); color: var(--ink); font-weight: 500; }
 .verdict { font-size: 12px; font-weight: 500; padding: 3px 10px; border-radius: 10px; background: var(--surface-2); color: var(--ink); }
