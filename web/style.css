@@ -200,6 +200,7 @@ textarea.field { height: auto; padding: 10px 12px; line-height: 1.5; resize: ver
 .is-hidden { opacity: 0.45; }
 .mini { min-width: 36px; height: 36px; border-radius: 8px; border: 1px solid var(--chip-line); background: transparent; color: var(--ink); font-size: 13px; padding: 0 8px; }
 .kind { font-size: 11px; color: var(--muted); margin-left: 6px; font-family: var(--mono); letter-spacing: 0.04em; }
+.kind.times { color: var(--rose); }
 
 /* bottom nav */
 .tabs { position: sticky; bottom: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-top: 1px solid var(--surface-2); background: var(--nav); padding: 6px 0 max(18px, env(safe-area-inset-bottom)); z-index: 5; }
@@ -217,6 +218,11 @@ textarea.field { height: auto; padding: 10px 12px; line-height: 1.5; resize: ver
 .stepper { display: flex; align-items: center; gap: 10px; }
 .stepper .big { flex: 1; min-width: 0; height: 52px; border: 1px solid var(--rose); border-radius: 14px; background: var(--bg); color: var(--ink); font-size: 24px; font-weight: 500; text-align: center; }
 .stepper .icon-btn { border: 1px solid var(--chip-line); background: var(--bg); font-size: 20px; }
+.time-chip { padding-right: 0; gap: 0; font-family: var(--mono); font-size: 14px; }
+.time-chip button { width: 40px; height: 42px; border: none; background: transparent; color: var(--muted); font-size: 18px; line-height: 1; }
+.time-chip button:hover { color: var(--rose-hover); }
+.time-new { display: inline-flex; gap: 8px; }
+.field-group > .error:empty { display: none; }
 .seg { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; padding: 4px; border-radius: 14px; background: var(--bg); }
 .seg button { min-height: 44px; border: none; border-radius: 10px; background: transparent; color: var(--muted); font-size: 15px; }
 .seg button[aria-pressed="true"] { background: var(--surface-2); color: var(--ink); font-weight: 500; }
