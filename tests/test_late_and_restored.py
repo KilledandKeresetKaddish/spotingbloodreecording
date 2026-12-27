@@ -500,8 +500,37 @@ def test_restored_where_an_older_record_is_gone(client, clock, change):
     assert r.json()["entries"] == 1 and config_item(client, med)["next"] == "2030-03-04"
 
 
-def test_restored_where_a_cup_is_gone(client, clock):
-    """It comes back with the highest id. That says nothing about the dose taken since the backup."""
+def test_a_deleted_record_goes_back_where_it_was(client, clock):
+    """Taken in the morning, then set to every two days from that day on, taken again at seven:
+    22:00 still rings. So it does when the morning's record was deleted and is brought back."""
+    clock.now = at("2030-03-01 10:40")
+    med = add_med(client, "药物A", "20:00", "22:00")
+    first = record(client, med, "2030-03-01", "10:33")
+    set_times(client, med, "20:00", "22:00", every=2, next="2030-03-01")
+    clock.now = at("2030-03-01 19:02")
+    record(client, med, "2030-03-01", "19:01")
+    before, data = bodies(client), client.get("/api/export.json").json()
+    assert list(before)[0] == "med.20300301.2200"
+    client.delete(f"/api/entries/{first['id']}")
+    assert client.post("/api/import", json=data, params={"restore": "true"}).json()["entries"] == 1
+    assert bodies(client) == before and client.get("/api/export.json").json()["entries"] == data["entries"]
+
+
+def test_restored_into_a_server_that_was_used(client, clock, tmp_path):
+    """Its own records have some of the ids. The ones from the file stay in their order."""
+    c = restored(tmp_path, {**client.get("/api/export.json").json(), "entries": []})
+    for k in range(4):
+        record(c, "water", "2030-03-02", f"0{k}:00")
+    c.delete("/api/entries/2")
+    file = [{"id": k, "date": "2030-03-01", "item_id": "water", "value": 500, "time": f"0{k}:00"} for k in (1, 2, 3, 9)]
+    assert c.post("/api/import", json={"format": "health-log", "version": 1, "entries": file}).json()["entries"] == 4
+    found = {e["id"]: e["time"] for e in c.get("/api/days/2030-03-01").json()["entries"]}
+    assert [found[k] for k in sorted(found)] == ["01:00", "02:00", "03:00", "09:00"] and max(found) == 8
+
+
+def test_restored_where_a_cup_was_changed(client, clock):
+    """The old one comes back next to it, with the highest id. That says nothing about the dose
+    taken since the backup."""
     clock.now = at("2030-03-01 08:00")
     med = add_med(client, "药物A")
     cup = record(client, "water", "2030-03-01")
@@ -510,7 +539,7 @@ def test_restored_where_a_cup_is_gone(client, clock):
     data = client.get("/api/export.json").json()
     clock.now = at("2030-03-01 22:10")
     record(client, med, "2030-03-01", "22:05")
-    client.delete(f"/api/entries/{cup['id']}")
+    client.patch(f"/api/entries/{cup['id']}", json={"value": 250})
     assert client.post("/api/import", json=data, params={"restore": "true"}).json()["entries"] == 1
     assert config_item(client, med)["next"] == "2030-03-03"
 
