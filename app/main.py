@@ -499,7 +499,7 @@ def restore_intervals(conn: sqlite3.Connection, intervals: dict[str, tuple[int, 
     for item_id, (every, start, limit) in intervals.items():
         mine = ids.get(item_id, {})
         before = max((new for old, new in mine.items() if old <= limit), default=0)
-        # one from before that was gone here has come back with the highest id: the later ones still count
+        # one from before that was changed here comes back next to it, with the highest id: the later ones still count
         later = min((new for old, new in mine.items() if old > limit), default=math.inf)
         save_interval(conn, item_id, every, start, min(before, later - 1))
     # doses taken here since the backup was made count as well, although their ids can be older
@@ -1180,6 +1180,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         pins: list[str] = []  # items marked on the strip in the file, in file order
         ids: dict[str, dict[int, int]] = {}  # per item: the file's entry ids, and the ones they have here
         matched: set[int] = set()  # entries here that one of the file's stands for
+        entry_id = 0
         last_dose: dict[str, str] = {}  # by date, as far as the file goes
         # medications: every how many days, the next day, and the newest entry of the file when that was set
         intervals: dict[str, tuple[int, date, float]] = {}
@@ -1278,10 +1279,15 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     added["skipped"] += 1
                 else:
                     written = datetime.fromisoformat(e["created_at"]) if e.get("created_at") else utc_now()
+                    # one that was deleted here gets its old place back, before those written after it
+                    own = int(e.get("id") or 0)
+                    place = conn.execute("SELECT :own WHERE :own > :last AND :own < (SELECT MAX(id) FROM entries)"
+                                         " AND NOT EXISTS (SELECT 1 FROM entries WHERE id = :own)",
+                                         {"own": own, "last": entry_id}).fetchone()
                     entry_id = conn.execute(
-                        "INSERT INTO entries (date, item_id, value, choice, text, time, source, created_at)"
-                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        (d, item["id"], value, choice, text, time, source, utc_text(written))).lastrowid
+                        "INSERT INTO entries (id, date, item_id, value, choice, text, time, source, created_at)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (place and own, d, item["id"], value, choice, text, time, source, utc_text(written))).lastrowid
                     added["entries"] += 1
                 matched.add(entry_id)
                 if e.get("id"):
