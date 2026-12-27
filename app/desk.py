@@ -197,16 +197,15 @@ def open_slots(med: Med, days: Iterable[date], today: date, tz: ZoneInfo,
 @dataclass(frozen=True)
 class Cup:
     day: date
-    at: datetime | None             # when it was drunk, if that is known
+    at: datetime | None             # when it was drunk (UTC), if that is known
 
 
 def cup(day: date, hhmm: str | None, written: datetime, tz: ZoneInfo) -> Cup:
     """A water record. One tap writes no time, so then it is the moment it was written down,
     if that was on the day it is for."""
     if hhmm:
-        return Cup(day, slot_moment(day, hhmm, tz))
-    written = written.astimezone(tz)
-    return Cup(day, written if written.date() == day else None)
+        return Cup(day, slot_moment(day, hhmm, tz).astimezone(timezone.utc))
+    return Cup(day, written if written.astimezone(tz).date() == day else None)
 
 
 @dataclass(frozen=True)
@@ -240,6 +239,7 @@ def rings(water: Water, now: datetime, tz: ZoneInfo) -> list[Ring]:
     if not water.on:
         return []
     overnight = water.stop <= water.start  # the window runs past midnight, and so does its day
+    all_day = water.stop == water.start    # and never really closes
 
     def window_day(cup: Cup) -> date:
         early = overnight and cup.at is not None and cup.at < slot_moment(cup.day, water.stop, tz)
@@ -247,17 +247,19 @@ def rings(water: Water, now: datetime, tz: ZoneInfo) -> list[Ring]:
 
     drunk = Counter(map(window_day, water.cups))
     known = [t for t in (water.since, *(c.at for c in water.cups if c.at), *water.skips) if t <= now]
-    last = max(known, default=water.since)
-    at = (last + water.every).astimezone(timezone.utc).replace(second=0, microsecond=0)
+    # all of this in UTC: two hours stay two hours when the clocks change
+    at = (max(known, default=water.since) + water.every).replace(second=0, microsecond=0)
     today = now.astimezone(tz).date()
+    # from the last cup on, however long ago, or the rings would shift from one day to the next
+    first = min(at.astimezone(tz).date(), today) - DAY
     out = []
-    for day in (today - DAY, today, today + DAY):
+    for day in (first + k * DAY for k in range((today - first).days + 2)):
         at = max(at, slot_moment(day, water.start, tz).astimezone(timezone.utc))
         close = slot_moment(day + DAY if overnight else day, water.stop, tz).astimezone(timezone.utc)
         if water.goal and drunk[day] >= water.goal:
             continue
         while at < close and at <= now + WATER_HORIZON:
-            ring = Ring(at, min(at + water.every, close), drunk[day])
+            ring = Ring(at, at + water.every if all_day else min(at + water.every, close), drunk[day])
             if ring.until > now:
                 out.append(ring)
             at += water.every

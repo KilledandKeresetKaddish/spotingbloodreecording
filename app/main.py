@@ -507,19 +507,21 @@ def due_days(conn: sqlite3.Connection, tz: ZoneInfo) -> dict[str, date]:
 
 
 def water_state(conn: sqlite3.Connection, tz: ZoneInfo, since: date | None = None) -> desk.Water | None:
-    """How water reminders are set and what was drunk lately. None while the water item is
-    hidden or gone. ``since`` is as above."""
+    """How water reminders are set, and what was drunk from ``since`` or from the last cup on.
+    None while the water item is hidden or gone."""
     item = conn.execute("SELECT i.id FROM items i JOIN categories c ON c.id = i.category_id"
                         " WHERE i.role = 'water' AND i.hidden = 0 AND c.hidden = 0").fetchone()
     if item is None:
         return None
     settings = load_settings(conn)
     changed = conn.execute("SELECT value FROM settings WHERE key = 'water_since'").fetchone()
-    first, last = desk_range(tz, since and since - DAY)  # a day more, because the dates of rings are UTC
-    cups = conn.execute("SELECT date, time, created_at FROM entries WHERE item_id = ? AND date BETWEEN ? AND ?",
-                        (item["id"], first, last))
-    answered = conn.execute("SELECT date, time, status, at FROM reminder_done WHERE item_id = ? AND date >= ?",
-                            (item["id"], first)).fetchall()
+    first, last = desk_range(tz, since)
+    cups = conn.execute(
+        "SELECT date, time, created_at FROM entries WHERE item_id = :id AND date <= :last"
+        " AND date >= MIN(:first, (SELECT MAX(date) FROM entries WHERE item_id = :id AND date <= :last))",
+        {"id": item["id"], "first": first, "last": last})
+    answered = conn.execute("SELECT date, time, status, at FROM reminder_done WHERE item_id = ?",
+                            (item["id"],)).fetchall()
 
     def clock(minutes: int) -> str:
         return f"{minutes // 60:02d}:{minutes % 60:02d}"
@@ -1095,6 +1097,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
         added = {"categories": 0, "items": 0, "entries": 0, "skipped": 0, "missing_item": 0}
         # entries of items deleted here (or missing from the file) are skipped and counted as missing_item
         pins: list[str] = []  # items marked on the strip in the file, in file order
+        intervals: dict[str, tuple[int, date]] = {}  # medications: every how many days, and the next day
+        last_dose: dict[str, str] = {}  # by date, as far as the file goes
         try:
             for c in body.get("categories", []):
                 cat_id, name = str(c["id"]), clean_name(str(c["name"]))[:40]
@@ -1143,8 +1147,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     if i.get("reminders") is not None:  # exports before 0.2 have none
                         save_times(conn, item_id, clean_times(i["reminders"]))
                     if i.get("every") is not None:  # before 0.3 neither
-                        save_interval(conn, item_id, clean_every(i["every"]),
-                                      parse_date(i["next"], "items.next") if i.get("next") else utc_now().date())
+                        intervals[item_id] = (clean_every(i["every"]), parse_date(i["next"], "items.next")
+                                              if i.get("next") else utc_now().date())
             if restore:
                 conn.execute("UPDATE items SET on_strip = 0")
             pinned = conn.execute("SELECT COUNT(*) FROM items WHERE on_strip = 1").fetchone()[0]
@@ -1165,6 +1169,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 if item is None:  # e.g. an item that was deleted here
                     added["missing_item"] += 1
                     continue
+                last_dose[item["id"]] = max(d, last_dose.get(item["id"], ""))
                 source = e.get("source") if e.get("source") in ("manual", "auto") else "manual"
                 if item["kind"] == "switch":
                     value, choice, text, time = 1, None, None, None
@@ -1184,6 +1189,14 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 conn.execute("INSERT INTO entries (date, item_id, value, choice, text, time, source)"
                              " VALUES (?, ?, ?, ?, ?, ?, ?)", (d, item["id"], value, choice, text, time, source))
                 added["entries"] += 1
+            # last, because only records written after this move the next day on, and the file's were
+            # there before. Doses taken here since the backup was made do count.
+            for item_id, (every, start) in intervals.items():
+                since = conn.execute("SELECT MAX(date) FROM entries WHERE item_id = ? AND date BETWEEN ? AND ?", (
+                    item_id, last_dose.get(item_id, "2000-01-01"), (utc_now().date() + DAY).isoformat())).fetchone()[0]
+                if since and since > last_dose.get(item_id, ""):
+                    start = max(start, date.fromisoformat(since) + every * DAY)
+                save_interval(conn, item_id, every, start)
         except (KeyError, TypeError, ValueError) as exc:
             conn.rollback()
             bad(f"文件内容不完整：{exc}", 422)

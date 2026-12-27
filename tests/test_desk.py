@@ -774,9 +774,33 @@ def test_changing_the_water_settings_starts_the_count_again(client, clock, db): 
 
 def test_water_across_a_clock_change(client, clock):
     """In Toronto the clocks go forward on 2030-03-10: two hours stay two hours."""
-    clock.now = at("2030-03-10 01:30", "America/Toronto")
+    clock.now = at("2030-03-10 01:00", "America/Toronto")
     remind_water(client, start=0, stop=1439)
+    assert [r["at"] for r in waters(client, TORONTO)][:2] == ["2030-03-10T04:00:00-04:00", "2030-03-10T06:00:00-04:00"]
+    clock.now = at("2030-03-10 01:40", "America/Toronto")
+    record(client, "water", "2030-03-10", "01:30")
     assert [r["at"] for r in waters(client, TORONTO)][:2] == ["2030-03-10T04:30:00-04:00", "2030-03-10T06:30:00-04:00"]
+
+
+def test_water_rings_do_not_shift_at_midnight(client, clock):
+    """All day, every 7 hours, and nothing drunk for a week."""
+    clock.now = at("2030-03-01 11:00")
+    remind_water(client, every=420, start=0, stop=0)
+
+    def around_midnight():
+        clock.now = at("2030-03-09 23:59")
+        before = [(r["id"], r["late"]) for r in waters(client)][:3]
+        clock.now = at("2030-03-10 00:01")
+        assert [(r["id"], r["late"]) for r in waters(client)][:3] == before
+        return waters(client)[0]["at"]
+
+    # 18:00 on the 1st, then every 7 hours: the one that is due stays, too
+    assert around_midnight() == "2030-03-09T22:00:00+08:00"
+    clock.now = at("2030-03-02 09:00")
+    record(client, "water", "2030-03-02", "08:30")
+    assert around_midnight() == "2030-03-09T22:30:00+08:00"
+    press(client, "skip", "water.20300302.0730", pressed="2030-03-02T16:40:00+08:00")
+    assert around_midnight() == "2030-03-09T23:40:00+08:00"
 
 
 # ---------------------------------------------------------------- records
@@ -1032,6 +1056,24 @@ def test_export_and_import(client, clock, tmp_path):  # B16
         bad = {**data, "items": [{**i, **change} if i["id"] == second else i for i in data["items"]]}
         assert client.post("/api/import", json=bad, params={"restore": "true"}).status_code == 422, change
     assert config_item(client, second)["every"] == 2 and config_item(client, second)["reminders"] == ["13:00"]
+
+
+def test_restoring_keeps_the_next_day_of_an_interval(client, clock, tmp_path):
+    clock.now = at("2030-03-01 12:00")
+    med = add_med(client, "药物A", "13:00")
+    record(client, med, "2030-03-01", "12:00")
+    set_times(client, med, "13:00", every=7, next="2030-03-02")  # sooner than the last dose says
+    backup = client.get("/api/export.json").json()
+    with TestClient(create_app(str(tmp_path / "new.db"))) as c:
+        for _ in range(2):  # into an empty database, and once more over itself
+            c.post("/api/import", json=backup, params={"restore": "true"})
+            assert config_item(c, med)["next"] == "2030-03-02"
+    # over a database that went on after the backup: what was taken since then counts
+    clock.now = at("2030-03-04 12:00")
+    record(client, med, "2030-03-03", "13:00")
+    record(client, med, "2030-06-01")  # a slip
+    client.post("/api/import", json=backup, params={"restore": "true"})
+    assert config_item(client, med)["next"] == "2030-03-10"
 
 
 def old_database(path, version, monkeypatch, tmp_path, *statements):
