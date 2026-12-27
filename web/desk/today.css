@@ -1,0 +1,89 @@
+/* 小窗「吃药喝水」，320 × 440。小修桌面约定 v1 的小窗页；颜色和 ../style.css 是同一套。
+   窗口是透明的，卡片铺满它。--desk-alpha 是小修调的浓淡：底、按钮的底和边线跟着变淡，字不变淡；
+   底越淡，暗的字越往亮靠，影子越重，免得看不清。 */
+html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+.card {
+  --a: var(--desk-alpha, 1);
+  --b: var(--a);                                  /* buttons: solid again while the pointer or the focus is here */
+  --rose: 199, 127, 143;
+  --ink: #e8c2cb;
+  --bright: #f3d4dc;
+  --thin: calc(1 - var(--a));
+  --soft: color-mix(in srgb, #a8848c, var(--bright) calc(var(--thin) * 100%));
+  --tint: color-mix(in srgb, rgb(var(--rose)), var(--bright) calc(var(--thin) * 85%));
+  color-scheme: dark;                             /* not on html: that would paint the window behind the card */
+  display: flex; flex-direction: column; gap: 10px;
+  height: 100%; padding: 14px 16px; border-radius: 15px;
+  color: var(--ink); background: rgba(12, 11, 16, calc(var(--a) * .92));
+  box-shadow: inset 0 0 0 1px rgba(var(--rose), .5);
+  font: 500 15px/1.35 'Cormorant Garamond', 'Noto Serif SC', 'Songti SC', 'STSong', 'Source Han Serif SC', Georgia, serif;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, .75), 0 0 calc(2px + var(--thin) * 4px) rgba(0, 0, 0, var(--thin));
+}
+.card:is(:hover, :focus-within) { --b: 1; }
+
+h1, h2, p, ul { margin: 0; padding: 0; font-weight: 500; }
+h1 { flex: 1; font-size: 16px; line-height: 24px; color: var(--bright); letter-spacing: .03em; }
+h2 {
+  display: flex; align-items: center; gap: 8px; font-size: 12px; line-height: 16px; letter-spacing: .18em;
+  color: var(--tint); font-family: 'Spline Sans Mono', 'SF Mono', ui-monospace, Consolas, monospace;
+}
+h2::before { content: '✦'; font-size: 9px; letter-spacing: 0; }
+h2::after { content: ''; flex: 1; height: 1px; background: linear-gradient(90deg, rgba(var(--rose), .55), transparent); }
+
+button, .link { font: inherit; color: inherit; text-shadow: inherit; cursor: pointer; }
+button { border: 0; background: none; padding: 0; }
+button:disabled { cursor: default; color: var(--soft); }
+:focus-visible { outline: 2px solid rgb(var(--rose)); outline-offset: 2px; border-radius: 8px; }
+
+header { display: flex; align-items: center; gap: 8px; height: 24px; flex: none; user-select: none; cursor: default; }
+svg { display: block; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.moon { color: var(--tint); filter: drop-shadow(0 0 2px rgba(0, 0, 0, var(--thin))); }
+.tool { width: 22px; height: 22px; display: grid; place-items: center; color: color-mix(in srgb, var(--tint) calc(var(--b) * 100%), transparent); }
+.tool:hover { color: var(--bright); }
+.tool[data-desk-pin][aria-pressed="false"] { opacity: .5; }
+html:not([data-desk-pinned]) [data-desk-pin] { display: none; }   /* a browser, or a desk older than 0.2.4 */
+
+.meds { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 2px; }
+#meds { flex: 1; overflow-y: auto; list-style: none; margin: 0 -8px; padding: 0 8px; scrollbar-width: thin; scrollbar-color: rgba(var(--rose), .35) transparent; }
+.row, #meds li { display: flex; align-items: center; gap: 8px; }
+#meds li { height: 48px; border-bottom: 1px solid rgba(var(--rose), .12); }
+#meds li:last-child { border-bottom: 0; }
+#meds li.empty { height: auto; padding: 14px 0; color: var(--soft); font-size: 14px; }
+.text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-left: -6px; padding-left: 6px; }  /* room for the shadow */
+.when { font-size: 12px; line-height: 16px; color: var(--soft); }
+.due .when { color: color-mix(in srgb, #dc97a6, var(--bright) calc(var(--thin) * 60%)); }
+
+.do {
+  flex: none; height: 32px; padding: 0 13px; border-radius: 8px; font-size: 14px; color: var(--ink);
+  border: 1px solid rgba(var(--rose), calc(var(--b) * .38)); background: rgba(17, 15, 23, calc(var(--b) * .8));
+  transition: background .16s, border-color .16s;
+}
+.due .do, .do.big { color: var(--bright); border-color: rgba(var(--rose), calc(var(--b) * .9)); background: rgba(var(--rose), calc(var(--b) * .22)); }
+.do:hover:enabled { border-color: rgb(var(--rose)); background: rgba(var(--rose), .34); }
+.do:active:enabled { background: rgba(var(--rose), .46); }
+.do:disabled { color: var(--soft); border-color: rgba(var(--rose), calc(var(--b) * .2)); background: rgba(17, 15, 23, calc(var(--b) * .5)); }
+.not { flex: none; height: 32px; padding: 0 4px; font-size: 13px; color: var(--soft); }
+.not:hover:enabled { color: var(--bright); }
+
+.water { flex: none; display: flex; flex-direction: column; gap: 8px; }
+.water .row { height: 44px; }
+.do.big { height: 44px; padding: 0 18px; font-size: 15px; }
+.marks { font-size: 10px; line-height: 14px; letter-spacing: 2px; color: var(--tint); white-space: nowrap; }
+.marks i { font-style: normal; opacity: .4; }
+
+footer { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 32px; border-top: 1px solid rgba(var(--rose), .16); padding-top: 4px; }
+#say { flex: 1; min-width: 0; font-size: 12px; line-height: 15px; color: var(--soft); }
+#say.trouble { color: #eba197; }
+.link { flex: none; font-size: 13px; line-height: 28px; color: var(--tint); text-decoration: none; }
+.link:hover { color: var(--bright); }
+
+/* in a plain browser: solid, square, in the middle */
+.solid body { display: grid; place-items: center; background: #0c0b10; }
+.solid .card { --a: 1; width: 100%; max-width: 320px; max-height: 440px; border-radius: 0; background: #0c0b10; }
+.solid [data-desk-close] { display: none; }
+
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }

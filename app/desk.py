@@ -44,12 +44,10 @@ MAX_REV = 64                        # characters it keeps of a rev
 NEXT_SYNC = 300                     # seconds
 
 MED_LATE = 240                      # minutes a popup may come late, after the computer was off
-MED_ACTIONS = [{"id": "taken", "label": "都吃了"}]
+WINDOW = {"id": "today", "name": "吃药喝水", "path": "/desk/today.html", "width": 320, "height": 440}
+MED_ACTIONS = [{"id": "taken", "label": "都吃了"}, {"id": "pick", "label": "挑着记", "open": WINDOW["id"]}]
 WATER_ACTIONS = [{"id": "drink", "label": "喝了 +1"}, {"id": "skip", "label": "跳过"}]
-# Buttons the server takes. "pick" opens the small window, which comes in the next
-# step; until then no popup has it, and WINDOWS stays empty.
-ACCEPTS = {"med": ("taken", "pick", "ok"), "water": ("drink", "skip", "ok")}
-WINDOWS: list[dict] = []
+ACCEPTS = {"med": ("taken", "pick", "ok"), "water": ("drink", "skip", "ok")}  # buttons the server takes
 
 REMINDER_RE = re.compile(r"(med|water)\.(20[0-9]{2})([0-9]{2})([0-9]{2})\.([0-9]{2})([0-9]{2})(?:\.([0-9]{1,3}))?")
 
@@ -95,7 +93,7 @@ class Med:
     name: str
     times: dict[str, datetime]      # HH:MM -> when it was added (UTC)
     doses: tuple[Dose, ...] = ()
-    # slots answered on a popup, and the record that wrote (None: skipped)
+    # slots answered on a popup or in the small window, and the record that wrote (None: 不吃)
     answered: dict[tuple[date, str], int | None] = field(default_factory=dict)
     every: int = 1                  # days from one dose to the next
     # only for every > 1: the first day to ask, as it was set, and the newest record
@@ -109,8 +107,9 @@ class Med:
     def counted(self) -> list[Dose]:
         """The records that decide which slots still wait.
 
-        A popup's button answers its own slot. For a daily medication its record then does
-        nothing else: pressed the next morning, it must not use up that day's reminder too.
+        A popup's button, or a row of the small window, answers its own slot. For a daily
+        medication the record then does nothing else: pressed the next morning, it must not
+        use up that day's reminder too.
         Taken every few days, what counts is the day it was really taken. Records from before
         the next day was set neither move that day nor settle it, only the days before it.
         """
@@ -160,8 +159,10 @@ def still_open(times: list[str], day: date, doses: list[Dose]) -> list[str]:
 
 def next_due(med: Med, tz: ZoneInfo, until: datetime = datetime.max) -> tuple[date | None, date]:
     """For a medication taken every few days: the last day it was taken, and the first day to
-    ask again. Records after ``until``, a time on the clock, are left out."""
+    ask again. Records after ``until``, a time on the clock, are left out. A day with a 「不吃」
+    counts like one it was taken on."""
     taken = [(dose_day(d, med.times), d.id > med.after) for d in med.counted if d.at <= until]
+    taken += [(day, day >= med.start) for (day, _), entry in med.answered.items() if entry is None]
     last = max((day for day, _ in taken), default=None)
     moved = max((day for day, later in taken if later), default=None)
     due = max(med.start, moved + med.every * DAY) if moved else med.start
@@ -202,6 +203,12 @@ def open_slots(med: Med, days: Iterable[date], today: date, tz: ZoneInfo,
             if at >= med.times[hhmm] and wall(day, hhmm) >= latest:
                 out.append(Slot(med, day, hhmm, at, again=bool(due) and due < day <= today))
     return out
+
+
+def waiting(med: Med, now: datetime, tz: ZoneInfo) -> list[Slot]:
+    """The slots that are due and still wait, at most a day old, earliest first."""
+    today = now.astimezone(tz).date()
+    return [s for s in open_slots(med, [today - DAY, today], today, tz) if now - KEEP <= s.at <= now]
 
 
 # ---------------------------------------------------------------- water
@@ -344,6 +351,7 @@ def med_reminder(group: list[Slot], now: datetime, popups: dict[str, int]) -> di
         "title": "该吃药了",
         "body": name_list([s.med.name + ("（上次没记）" if s.again else "") for s in group]),
         "actions": MED_ACTIONS,
+        "open": WINDOW["id"],
         "late": MED_LATE,
     }
 
@@ -357,6 +365,7 @@ def water_reminder(ring: Ring, water: Water, tz: ZoneInfo, now: datetime, popups
         "title": "该喝水了",
         "body": f"今天 {cups} 杯" if ring.cups else "今天还没喝",
         "actions": WATER_ACTIONS,
+        "open": WINDOW["id"],
         "late": (ring.until - ring.at) // timedelta(minutes=1),
     }
 
@@ -398,7 +407,7 @@ def feed(meds: Iterable[Med], water: Water | None, now: datetime, tz: ZoneInfo, 
         "through": through.isoformat(),
         "reminders": [r for _, _, r in listed[:MAX_REMINDERS]],
         "badge": badge(sum(s.at <= now for s in slots), sum(c.day == today for c in water.cups) if water else 0),
-        "windows": WINDOWS,
+        "windows": [WINDOW],
         "next": NEXT_SYNC,
     }
 
@@ -440,12 +449,14 @@ def parse_moment(value: Any, tz: ZoneInfo) -> datetime | None:
 def as_shown(med: Med, day: date, hhmm: str, synced: datetime) -> Med:
     """A medication as the popup for this slot had it: due that day, at that time, whatever was
     set since. It was right when it was synced, so only a record written after that can have
-    answered it; one that an earlier popup's button wrote was about that dose."""
+    answered it; one that an earlier popup's button wrote was about that dose, and a 「不吃」
+    was only about its own."""
     times = {**med.times, hhmm: LONG_AGO}
     pressed = set(med.answered.values())
     doses = tuple(d for d in med.doses
                   if d.written >= synced and (dose_day(d, times) >= day or d.id not in pressed))
-    return replace(med, times=times, doses=doses, start=day, after=0)
+    answered = {slot: entry for slot, entry in med.answered.items() if entry is not None or slot == (day, hhmm)}
+    return replace(med, times=times, doses=doses, answered=answered, start=day, after=0)
 
 
 def press(act: dict, meds: Iterable[Med], water: Water | None, tz: ZoneInfo) -> Press:

@@ -32,7 +32,7 @@ from . import cycles, desk
 from .db import connect, migrate
 from .seed import DEFAULT_SETTINGS, seed
 
-APP_VERSION = "0.3.1"
+APP_VERSION = "0.4.0"
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 DAY = timedelta(days=1)
 
@@ -588,6 +588,58 @@ def seen_key(conn: sqlite3.Connection, key: str) -> str | None:
     return row["result"] if row else None
 
 
+def read_reminder(value: Any, name: str = "reminder") -> tuple[str, date, str]:
+    """A reminder's id as (class, date, HH:MM)."""
+    target = desk.parse_reminder(value)
+    if target is None:
+        bad(f"{name} 不是一次提醒", 422)
+    return target[:3]
+
+
+def waiting_slot(conn: sqlite3.Connection, tz: ZoneInfo, item_id: str, reminder: str) -> desk.Slot | None:
+    """The one time of this medication that a reminder's id names. None when it does not wait
+    any more: recorded, on a popup or skipped."""
+    cls, day, hhmm = read_reminder(reminder)
+    med = next((m for m in medications(conn, tz, day, hidden=True) if m.id == item_id), None)
+    if cls != "med" or med is None or hhmm not in med.times:
+        bad("这种药没有这个钟点", 404)
+    return next((s for s in desk.open_slots(med, [day], today_in(tz), tz) if s.time == hhmm), None)
+
+
+def settle(conn: sqlite3.Connection, item_id: str, day: date, hhmm: str, entry_id: int | None, at: datetime) -> None:
+    """This one time is answered: by a record, or without one by a 跳过 or a 「不吃」."""
+    conn.execute("INSERT INTO reminder_done (item_id, date, time, status, entry_id, at) VALUES (?, ?, ?, ?, ?, ?)",
+                 (item_id, day.isoformat(), hhmm, "taken" if entry_id else "skipped", entry_id, utc_text(at)))
+
+
+def today_state(conn: sqlite3.Connection, tz: ZoneInfo) -> dict:
+    """What the small window shows: every medication and water, today."""
+    now, today = utc_now(), today_in(tz)
+    sums = {r["item_id"]: r for r in conn.execute(
+        "SELECT item_id, COUNT(*) AS count, TOTAL(value) AS total, MAX(time) AS last FROM entries"
+        " WHERE date = ? GROUP BY item_id", (today.isoformat(),))}
+    nothing = {"count": 0, "total": 0, "last": None}
+    water = water_state(conn, tz, today)
+    return {
+        "date": today.isoformat(),
+        "meds": [{
+            "id": m.id,
+            "name": m.name,
+            "count": sums.get(m.id, nothing)["count"],
+            "last": sums.get(m.id, nothing)["last"],
+            "next": max(desk.next_due(m, tz)[1], today).isoformat() if m.every > 1 else None,
+            "pending": [{"id": desk.reminder_id("med", s.day, s.time), "date": s.day.isoformat(), "time": s.time}
+                        for s in desk.waiting(m, now, tz)],
+        } for m in medications(conn, tz, today - DAY)],
+        "water": water and {
+            "id": water.id,
+            "count": sums.get(water.id, nothing)["count"],
+            "total": sums.get(water.id, nothing)["total"],
+            "goal": water.goal or None,
+        },
+    }
+
+
 def popups_answered(conn: sqlite3.Connection) -> dict[str, int]:
     """For desk.feed: the id of a first popup -> the number of the last one that was answered."""
     return {r["key"].removeprefix("popup:"): int(r["result"])
@@ -610,9 +662,8 @@ def carry_out(conn: sqlite3.Connection, act: dict, tz: ZoneInfo) -> str:
             return "refused"
         entries = [insert_entry(conn, press.at.date(), item_id, *c)
                    for (item_id, *_), c in zip(press.settled, cleaned)]
-    conn.executemany("INSERT INTO reminder_done (item_id, date, time, status, entry_id, at) VALUES (?, ?, ?, ?, ?, ?)",
-                     [(item_id, day.isoformat(), hhmm, press.status, entry, utc_text(press.at))
-                      for (item_id, day, hhmm, _), entry in zip(press.settled, entries)])
+    for (item_id, *slot, _), entry in zip(press.settled, entries):
+        settle(conn, item_id, *slot, entry, press.at)
     if press.status:
         conn.execute("INSERT INTO desk_keys (key, result) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET"
                      " result = MAX(CAST(result AS INTEGER), CAST(excluded.result AS INTEGER))",
@@ -661,6 +712,7 @@ class EntryIn(BaseModel):
     choice: str | None = Field(default=None, max_length=40)
     text: str | None = Field(default=None, max_length=4000)
     time: str | None = Field(default=None, max_length=5)
+    reminder: str | None = None  # the one time that this dose answers, by the reminder's id
 
 
 class EntryPatch(BaseModel):
@@ -678,6 +730,11 @@ class RemindersIn(BaseModel):
     times: list[str]
     every: int | None = None    # days from one dose to the next; left out = as it is
     next: str | None = None     # the next day to ask, for every > 1; left out = worked out here
+
+
+class SkipIn(BaseModel):
+    item_id: str
+    reminder: str
 
 
 async def json_or_none(request: Request) -> Any:
@@ -702,6 +759,16 @@ def page_zone(x_tz: str | None = Header(default=None)) -> ZoneInfo:
 
 
 # ---------------------------------------------------------------- app
+
+class Pages(StaticFiles):
+    """The browser asks each time whether a file changed (mostly it did not: 304). Without this
+    it may keep an old script for a day, and run it with the new page after an upgrade."""
+
+    def file_response(self, *args, **kwargs) -> Response:
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
 
 def create_app(db_path: str | None = None) -> FastAPI:
     db_path = db_path or os.environ.get("HEALTH_DB", "data/health.db")
@@ -910,7 +977,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
             bad("「下次」要在今天到一年以内", 422)
         save_times(conn, item_id, times)
         if start or every != item["remind_every"]:
-            if start is None:  # counted from the last dose there is, but not in the past
+            if start:  # this day it is, also when it was a 「不吃」 before
+                conn.execute("DELETE FROM reminder_done WHERE item_id = ? AND status = 'skipped' AND date >= ?",
+                             (item_id, start.isoformat()))
+            else:  # counted from the last dose there is, but not in the past
                 med = next(m for m in medications(conn, tz, today, hidden=True) if m.id == item_id)
                 _, start = desk.next_due(replace(med, every=every, start=today, after=0), tz)
             save_interval(conn, item_id, every, start)
@@ -920,9 +990,12 @@ def create_app(db_path: str | None = None) -> FastAPI:
     # -- entries
 
     @app.post("/api/entries")
-    def add_entry(body: EntryIn, x_rid: str | None = Header(default=None), conn: sqlite3.Connection = Conn):
+    def add_entry(body: EntryIn, x_rid: str | None = Header(default=None), tz: ZoneInfo = Depends(page_zone),
+                  conn: sqlite3.Connection = Conn):
         """X-Rid is optional: a value the caller makes up per record. Sending the same one
-        again (the answer got lost) returns that record instead of adding another."""
+        again (the answer got lost) returns that record instead of adding another.
+        With a reminder it is like that popup's button: the dose answers that time and no
+        other, and nothing is recorded when something else already did."""
         if x_rid is not None and not RID_RE.fullmatch(x_rid):
             bad("X-Rid 需要 8 到 64 个字母、数字、_ 或 -", 422)
         conn.execute("BEGIN IMMEDIATE")  # the same X-Rid twice at once must not add two records
@@ -939,6 +1012,11 @@ def create_app(db_path: str | None = None) -> FastAPI:
         item = get_item(conn, body.item_id)
         value, choice, text, time = clean_entry(item, load_settings(conn), body.value, body.choice,
                                                 body.text, body.time)
+        slot = None
+        if body.reminder is not None:
+            slot = waiting_slot(conn, tz, item["id"], body.reminder)
+            if slot is None:
+                bad("这一次已经记过了", 409)
         existing = None
         if item["kind"] in SINGLE_KINDS:
             existing = conn.execute("SELECT id FROM entries WHERE date = ? AND item_id = ? ORDER BY id LIMIT 1",
@@ -949,6 +1027,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
                          " WHERE id = ?", (value, choice, text, time, entry_id))
         else:
             entry_id = insert_entry(conn, d, item["id"], value, choice, text, time)
+        if slot:
+            settle(conn, item["id"], slot.day, slot.time, entry_id, utc_now())
         if x_rid is not None:
             conn.execute("INSERT INTO desk_keys (key, result) VALUES (?, ?)", (f"rid:{x_rid}", str(entry_id)))
         conn.commit()
@@ -977,7 +1057,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         conn.commit()
         return entry_dict(entry)
 
-    # -- 小修桌面: what web/desk/sync.js asks for
+    # -- 小修桌面: what web/desk/sync.js asks for, and web/desk/today.js after it
 
     @app.get("/api/desk")
     def desk_feed(tz: ZoneInfo = Depends(caller_zone), conn: sqlite3.Connection = Conn):
@@ -1002,6 +1082,29 @@ def create_app(db_path: str | None = None) -> FastAPI:
             conn.execute("INSERT INTO desk_keys (key, result) VALUES (?, ?)", (f"act:{key}", result))
         conn.commit()
         return {"result": result}
+
+    @app.get("/api/desk/today")
+    def desk_today(tz: ZoneInfo = Depends(caller_zone), conn: sqlite3.Connection = Conn):
+        """Read-only, like the feed."""
+        return JSONResponse(today_state(conn, tz), headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/desk/skip")
+    def skip_dose(body: SkipIn, tz: ZoneInfo = Depends(caller_zone), conn: sqlite3.Connection = Conn):
+        """「不吃」: this one time is not asked for again, and nothing is recorded."""
+        conn.execute("BEGIN IMMEDIATE")
+        slot = waiting_slot(conn, tz, body.item_id, body.reminder)
+        if slot:
+            settle(conn, body.item_id, slot.day, slot.time, None, utc_now())
+        conn.commit()
+        return {"ok": True}
+
+    @app.delete("/api/desk/skip")
+    def take_back_skip(item_id: str, reminder: str, conn: sqlite3.Connection = Conn):
+        _, day, hhmm = read_reminder(reminder)
+        conn.execute("DELETE FROM reminder_done WHERE item_id = ? AND date = ? AND time = ? AND status = 'skipped'",
+                     (item_id, day.isoformat(), hhmm))
+        conn.commit()
+        return {"ok": True}
 
     # -- days, calendar, cycles
 
@@ -1094,10 +1197,16 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.get("/api/export.json")
     def export_json(conn: sqlite3.Connection = Conn):
         times, due = reminder_times(conn), due_days(conn, ZoneInfo("UTC"))
-        popups = {r["entry_id"]: desk.reminder_id("water" if r["role"] == "water" else "med",
-                                                  date.fromisoformat(r["date"]), r["time"])
-                  for r in conn.execute("SELECT d.*, i.role FROM reminder_done d JOIN items i ON i.id = d.item_id"
-                                        " WHERE d.entry_id IS NOT NULL")}
+        popups: dict[int, str] = {}         # entry id -> the reminder it answered
+        skipped: dict[str, list[str]] = {}  # medication -> the ones that got a 「不吃」
+        for r in conn.execute("SELECT d.*, i.role FROM reminder_done d JOIN items i ON i.id = d.item_id"
+                              " ORDER BY d.date, d.time"):
+            cls = "water" if r["role"] == "water" else "med"
+            reminder = desk.reminder_id(cls, date.fromisoformat(r["date"]), r["time"])
+            if r["entry_id"]:
+                popups[r["entry_id"]] = reminder
+            elif cls == "med":
+                skipped.setdefault(r["item_id"], []).append(reminder)
         data = {
             "format": EXPORT_FORMAT,
             "version": EXPORT_VERSION,
@@ -1107,9 +1216,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
             # "next" is worked out, for people and for 0.3.0; the two after it are what it came from
             "items": [{**item_dict(r), "reminders": times.get(r["id"], []), "every": r["remind_every"],
                        "next": due[r["id"]].isoformat() if r["id"] in due else None,
-                       "next_set": r["remind_from"], "next_set_after": r["remind_after"]}
+                       "next_set": r["remind_from"], "next_set_after": r["remind_after"],
+                       "skipped": skipped.get(r["id"], [])}
                       for r in conn.execute("SELECT * FROM items ORDER BY category_id, sort, rowid")],
-            # "reminder": the popup whose button wrote the record, for those that have one
+            # "reminder": the one time a dose or a cup answers, when a popup or the small window said so
             "entries": [{**entry_dict(r), **({"reminder": popups[r["id"]]} if r["id"] in popups else {})}
                         for r in conn.execute("SELECT * FROM entries ORDER BY date, id")],
         }
@@ -1206,6 +1316,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
                         after = i.get("next_set_after")  # 0.3.0 only had "next", from all the entries in the file
                         intervals[item_id] = (clean_every(i["every"]), days[0] if days else utc_now().date(),
                                               math.inf if after is None else int(after))
+                    for reminder in i.get("skipped") or []:
+                        _, day, hhmm = read_reminder(reminder, "items.skipped")
+                        conn.execute("INSERT OR IGNORE INTO reminder_done (item_id, date, time, status)"
+                                     " VALUES (?, ?, ?, 'skipped')", (item_id, day.isoformat(), hhmm))
             if restore:
                 conn.execute("UPDATE items SET on_strip = 0")
             pinned = conn.execute("SELECT COUNT(*) FROM items WHERE on_strip = 1").fetchone()[0]
@@ -1256,11 +1370,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 if e.get("id"):
                     ids[e["id"]] = entry_id
                 if e.get("reminder") and (restore or not duplicate):
-                    popup = desk.parse_reminder(e["reminder"])
-                    if popup is None:
-                        bad("entries.reminder 不是一次提醒", 422)
+                    _, day, hhmm = read_reminder(e["reminder"], "entries.reminder")
                     conn.execute("INSERT OR IGNORE INTO reminder_done (item_id, date, time, status, entry_id)"
-                                 " VALUES (?, ?, ?, 'taken', ?)", (item["id"], popup[1].isoformat(), popup[2], entry_id))
+                                 " VALUES (?, ?, ?, 'taken', ?)", (item["id"], day.isoformat(), hhmm, entry_id))
             restore_intervals(conn, intervals, ids, last_dose)
         except (KeyError, TypeError, ValueError) as exc:
             conn.rollback()
@@ -1272,5 +1384,5 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return added
 
     # -- the page itself (mounted last so /api/* wins)
-    app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
+    app.mount("/", Pages(directory=WEB_DIR, html=True), name="web")
     return app

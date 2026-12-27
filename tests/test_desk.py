@@ -1,5 +1,5 @@
 """Reminders for 小修桌面. B1–B30 are the numbers in the spec's checklist; B15, B18 and the
-/api/desk/today half of B6 come with the small window. All names and dates are made up."""
+/api/desk/today half of B6 are in test_window.py. All names and dates are made up."""
 
 import json
 import socket
@@ -135,17 +135,14 @@ def test_feed_format(client, clock):  # B1
     assert (data["spec"], data["name"], data["next"]) == (1, "healthy", 300)
     assert data["through"] == "2030-03-08T05:20:00+00:00"
     assert data["badge"] == {"count": 2, "text": "2 样还没记"}
-    # only the reminders are here so far: no small window, so nothing opens one
-    assert data["windows"] == []
-    taken = [{"id": "taken", "label": "都吃了"}]
+    assert data["windows"] == [{"id": "today", "name": "吃药喝水", "path": "/desk/today.html", "width": 320, "height": 440}]
+    more = {"actions": [{"id": "taken", "label": "都吃了"}, {"id": "pick", "label": "挑着记", "open": "today"}],
+            "open": "today", "late": 240}
     assert all(1 <= len(r.pop("rev")) <= 64 for r in data["reminders"])  # what is in it: see "a press that arrives late"
     assert data["reminders"][:3] == [
-        {"id": "med.20300301.1300", "at": "2030-03-01T13:00:00+08:00", "title": "该吃药了", "body": "药物A、药物B",
-         "actions": taken, "late": 240},
-        {"id": "med.20300301.2200", "at": "2030-03-01T22:00:00+08:00", "title": "该吃药了", "body": "药物C",
-         "actions": taken, "late": 240},
-        {"id": "med.20300302.1300", "at": "2030-03-02T13:00:00+08:00", "title": "该吃药了", "body": "药物A、药物B",
-         "actions": taken, "late": 240},
+        {"id": "med.20300301.1300", "at": "2030-03-01T13:00:00+08:00", "title": "该吃药了", "body": "药物A、药物B", **more},
+        {"id": "med.20300301.2200", "at": "2030-03-01T22:00:00+08:00", "title": "该吃药了", "body": "药物C", **more},
+        {"id": "med.20300302.1300", "at": "2030-03-02T13:00:00+08:00", "title": "该吃药了", "body": "药物A、药物B", **more},
     ]
     assert data["reminders"][-1]["id"] == "med.20300308.1300"  # as far as "through"
 
@@ -155,7 +152,7 @@ def test_feed_format(client, clock):  # B1
     assert 1 <= len(ring.pop("rev")) <= 64
     assert ring == {
         "id": "water.20300301.0720", "at": "2030-03-01T15:20:00+08:00", "title": "该喝水了", "body": "今天 2 / 8 杯",
-        "actions": [{"id": "drink", "label": "喝了 +1"}, {"id": "skip", "label": "跳过"}], "late": 120}
+        "actions": [{"id": "drink", "label": "喝了 +1"}, {"id": "skip", "label": "跳过"}], "open": "today", "late": 120}
 
 
 def test_medication_comes_first_at_the_same_moment(client, clock):
@@ -1100,7 +1097,7 @@ def old_database(path, version, monkeypatch, tmp_path, *statements):
 
 
 def test_version_and_upgrade(client, clock, tmp_path, monkeypatch):  # B28
-    assert client.get("/api/health").json() == {"ok": True, "schema": 5, "version": "0.3.1"}
+    assert client.get("/api/health").json() == {"ok": True, "schema": 5, "version": "0.4.0"}
     # a database from before 0.2 keeps everything it has
     path = str(tmp_path / "old.db")
     old_database(path, 2, monkeypatch, tmp_path,
