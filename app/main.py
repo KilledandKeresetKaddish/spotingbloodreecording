@@ -549,8 +549,8 @@ def water_state(conn: sqlite3.Connection, tz: ZoneInfo, since: date) -> desk.Wat
         {"id": item["id"], "first": first, "last": last})
     answered = conn.execute("SELECT date, time FROM reminder_done WHERE item_id = ? AND date >= ?", (item["id"], first))
     # the last 跳过, however long ago: the count can still go from it
-    skip = conn.execute("SELECT at FROM reminder_done WHERE item_id = ? AND status = 'skipped' AND at <= ?"
-                        " ORDER BY date DESC, time DESC LIMIT 1", (item["id"], utc_text(utc_now()))).fetchone()
+    skip = conn.execute("SELECT MAX(at) FROM reminder_done WHERE item_id = ? AND status = 'skipped' AND at <= ?",
+                        (item["id"], utc_text(utc_now()))).fetchone()[0]
 
     def clock(minutes: int) -> str:
         return f"{minutes // 60:02d}:{minutes % 60:02d}"
@@ -565,7 +565,7 @@ def water_state(conn: sqlite3.Connection, tz: ZoneInfo, since: date) -> desk.Wat
         since=datetime.fromisoformat(changed["value"]) if changed else desk.LONG_AGO,
         cups=tuple(desk.cup(date.fromisoformat(r["date"]), r["time"], datetime.fromisoformat(r["created_at"]), tz)
                    for r in cups),
-        skips=(datetime.fromisoformat(skip["at"]),) if skip else (),
+        skips=(datetime.fromisoformat(skip),) if skip else (),
         answered=frozenset(desk.slot_moment(date.fromisoformat(r["date"]), r["time"], timezone.utc) for r in answered),
         amount=usual_amount(item, settings),
     )
@@ -588,10 +588,16 @@ def seen_key(conn: sqlite3.Connection, key: str) -> str | None:
     return row["result"] if row else None
 
 
+def popups_answered(conn: sqlite3.Connection) -> dict[str, int]:
+    """For desk.feed: the id of a first popup -> the number of the last one that was answered."""
+    return {r["key"].removeprefix("popup:"): int(r["result"])
+            for r in conn.execute("SELECT key, result FROM desk_keys WHERE key GLOB 'popup:*'")}
+
+
 def carry_out(conn: sqlite3.Connection, act: dict, tz: ZoneInfo) -> str:
     """Do what a pressed button asks for. Returns ok, stale or refused."""
     # only what the popup was about, and only from around its own day on
-    cls, day, _ = desk.parse_reminder(act.get("reminder")) or (None, None, None)
+    cls, day, hhmm, number = desk.parse_reminder(act.get("reminder")) or (None, None, None, 0)
     press = desk.press(act, medications(conn, tz, day, hidden=True) if cls == "med" else [],
                        water_state(conn, tz, day - DAY) if cls == "water" else None, tz)
     entries: list[int | None] = [None] * len(press.settled)
@@ -607,6 +613,10 @@ def carry_out(conn: sqlite3.Connection, act: dict, tz: ZoneInfo) -> str:
     conn.executemany("INSERT INTO reminder_done (item_id, date, time, status, entry_id, at) VALUES (?, ?, ?, ?, ?, ?)",
                      [(item_id, day.isoformat(), hhmm, press.status, entry, utc_text(press.at))
                       for (item_id, day, hhmm, _), entry in zip(press.settled, entries)])
+    if press.status:
+        conn.execute("INSERT INTO desk_keys (key, result) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET"
+                     " result = MAX(CAST(result AS INTEGER), CAST(excluded.result AS INTEGER))",
+                     (f"popup:{desk.reminder_id(cls, day, hhmm)}", str(number)))
     return press.result
 
 
@@ -973,7 +983,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def desk_feed(tz: ZoneInfo = Depends(caller_zone), conn: sqlite3.Connection = Conn):
         """Read-only: the desk asks every few minutes, all day."""
         yesterday = today_in(tz) - DAY
-        data = desk.feed(medications(conn, tz, yesterday), water_state(conn, tz, yesterday), utc_now(), tz)
+        data = desk.feed(medications(conn, tz, yesterday), water_state(conn, tz, yesterday), utc_now(), tz,
+                         popups_answered(conn))
         return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/desk/act")

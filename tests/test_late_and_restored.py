@@ -2,8 +2,7 @@
 More cases next to test_healthy_pr8_review.py. All names and dates are made up."""
 
 import sqlite3
-from datetime import date, timedelta
-from zoneinfo import ZoneInfo
+from datetime import timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -97,19 +96,65 @@ def test_what_was_not_on_the_popup_comes_as_another_one(client, clock, two, db):
     assert bodies(client)["med.20300301.1300"] == "药物A、药物B、药物C"
     assert send(client, shown, "2030-03-01 13:01") == "ok"
     now = bodies(client)
-    assert "med.20300301.1300" not in now and now["med.20300301.1300.3"] == "药物C"
+    assert "med.20300301.1300" not in now and now["med.20300301.1300.2"] == "药物C"
     assert now["med.20300302.1300"] == "药物A、药物B、药物C"  # tomorrow is one popup again
-    record(client, "water", "2030-03-01")  # nothing to do with it: the same id at every sync
-    assert send(client, popup(client, "med.20300301.1300.3"), "2030-03-01 13:31", key="k2") == "ok"
-    assert [e[0] for e in written(db)] == [a, b, "water", c]
+    # the first popup once more, on another computer: nothing new
+    assert send(client, shown, "2030-03-01 13:02", key="k2") == "ok"
+    rest = popup(client, "med.20300301.1300.2")
+    assert send(client, rest, "2030-03-01 13:31", key="k3") == "ok"
+    assert send(client, shown, "2030-03-01 13:03", key="k4") == "ok"
+    assert [e[0] for e in written(db)] == [a, b, c]
     assert not [i for i in bodies(client) if i.startswith("med.20300301")]
-    # what is ticked on the page does not split a popup that is on the screen, nor does one that was skipped
+    # what is ticked on the page does not split a popup that is on the screen
     record(client, a, "2030-03-02", "09:00")
     assert bodies(client)["med.20300302.1300"] == "药物B、药物C"
-    tomorrow = (date(2030, 3, 2), "13:00")
-    group = [medication("13:00", answered={tomorrow: None}), medication("13:00")]
-    data = desk.feed(group, None, at("2030-03-02 13:00"), ZoneInfo("Asia/Shanghai"))
-    assert "med.20300302.1300" in [r["id"] for r in data["reminders"]]
+
+
+@pytest.mark.parametrize("change, body", [
+    (lambda c, a: c.patch(f"/api/items/{a}", json={"hidden": True}), "药物C"),
+    (lambda c, a: c.delete(f"/api/items/{a}", params={"with_entries": "true"}), "药物C"),
+    (lambda c, a: c.delete(f"/api/entries/{c.get('/api/days/2030-03-01').json()['entries'][0]['id']}"), "药物A、药物C"),
+], ids=["hidden", "deleted", "undone"])
+def test_an_id_that_was_answered_never_comes_back(client, clock, two, change, body):
+    """Whatever happens to what the first popup answered, the desk would not ring for that id again."""
+    a, b, shown = two
+    clock.now = at("2030-03-01 12:58")
+    add_med(client, "药物C", "13:00")
+    clock.now = at("2030-03-01 13:30")
+    send(client, shown, "2030-03-01 13:01")
+    change(client, a)
+    now = bodies(client)
+    assert now["med.20300301.1300.2"] == body and "med.20300301.1300" not in now
+    send(client, popup(client, "med.20300301.1300.2"), "2030-03-01 13:31", key="k2")
+    send(client, shown, "2030-03-01 13:02", key="k3")  # the first one, late, from another computer
+    last = client.get("/api/days/2030-03-01").json()["entries"][-1]
+    client.delete(f"/api/entries/{last['id']}")
+    assert "med.20300301.1300.3" in bodies(client)
+
+
+def test_undoing_a_cup_brings_its_popup_back(client, clock):
+    clock.now = at("2030-03-01 11:00")
+    remind_water(client)
+    clock.now = at("2030-03-01 13:06")
+    assert send(client, waters(client)[0], "2030-03-01 13:05", action="drink") == "ok"
+    assert waters(client)[0]["id"] == "water.20300301.0705"
+    client.delete(f"/api/entries/{client.get('/api/days/2030-03-01').json()['entries'][0]['id']}")
+    ring = waters(client)[0]
+    assert (ring["id"], ring["at"]) == ("water.20300301.0500.2", "2030-03-01T13:00:00+08:00")
+    assert send(client, ring, "2030-03-01 13:06", action="skip", key="k2") == "ok"
+    assert waters(client)[0]["id"] == "water.20300301.0706"
+
+
+@pytest.mark.parametrize("action", ["drink", "skip"])
+def test_a_computer_whose_clock_is_ahead(client, clock, action):
+    """The press seems to come from the future: still the popup must not come back at once."""
+    clock.now = at("2030-03-01 11:00")
+    remind_water(client)
+    clock.now = at("2030-03-01 13:00") + timedelta(seconds=58)
+    assert send(client, waters(client)[0], "2030-03-01 13:01", action=action) == "ok"
+    assert waters(client)[0]["at"] > "2030-03-01T14"
+    clock.now += timedelta(seconds=2)
+    assert waters(client)[0]["at"] == "2030-03-01T15:01:00+08:00"
 
 
 def test_the_same_dose_written_down_since_the_sync(client, clock, two, db):
@@ -208,7 +253,8 @@ def test_a_cup_is_as_big_as_when_it_was_pressed(client, clock, db):
 def test_which_skip_the_count_goes_from(client, clock, db):
     clock.now = at("2030-03-01 11:00")
     remind_water(client)
-    for n, (reminder, pressed) in enumerate((("water.20300301.0500", "13:05"), ("water.20300301.0700", "15:07"))):
+    # a computer that was offline had both on the screen, and the older one was pressed last
+    for n, (reminder, pressed) in enumerate((("water.20300301.0700", "15:05"), ("water.20300301.0500", "15:07"))):
         press(client, "skip", reminder, key=f"k{n}", pressed=f"2030-03-01T{pressed}:00+08:00")
     clock.now = at("2030-03-01 15:10")
     press(client, "skip", "water.20300301.0900", key="ahead", pressed="2030-03-09T17:00:00+08:00")  # a clock that is wrong

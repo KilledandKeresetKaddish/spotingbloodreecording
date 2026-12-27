@@ -51,7 +51,7 @@ WATER_ACTIONS = [{"id": "drink", "label": "喝了 +1"}, {"id": "skip", "label": 
 ACCEPTS = {"med": ("taken", "pick", "ok"), "water": ("drink", "skip", "ok")}
 WINDOWS: list[dict] = []
 
-REMINDER_RE = re.compile(r"(med|water)\.(20[0-9]{2})([0-9]{2})([0-9]{2})\.([0-9]{2})([0-9]{2})(?:\.[0-9]{1,3})?")
+REMINDER_RE = re.compile(r"(med|water)\.(20[0-9]{2})([0-9]{2})([0-9]{2})\.([0-9]{2})([0-9]{2})(?:\.([0-9]{1,3}))?")
 
 
 # ---------------------------------------------------------------- time
@@ -247,7 +247,8 @@ def rings(water: Water, now: datetime, tz: ZoneInfo) -> list[Ring]:
     """The water reminders from now on, and the one that is due now, if any.
 
     The first comes ``every`` after the last cup, then one more each ``every``. One that would
-    fall outside the window comes when it opens again. A day that has its cups is quiet.
+    fall outside the window comes when it opens again. A day that has its cups is quiet, and
+    so is a ring that was answered, even by a computer whose clock is ahead of this one.
     """
     if not water.on:
         return []
@@ -273,7 +274,7 @@ def rings(water: Water, now: datetime, tz: ZoneInfo) -> list[Ring]:
             continue
         while at < close and at <= now + WATER_HORIZON:
             ring = Ring(at, at + water.every if all_day else min(at + water.every, close), drunk[day])
-            if ring.until > now:
+            if ring.until > now and ring.at not in water.answered:
                 out.append(ring)
             at += water.every
     return out
@@ -282,8 +283,17 @@ def rings(water: Water, now: datetime, tz: ZoneInfo) -> list[Ring]:
 # ---------------------------------------------------------------- the feed
 
 def reminder_id(cls: str, day: date, hhmm: str) -> str:
-    """What parse_reminder reads: a medication's local date and time, or a water ring's in UTC."""
+    """What parse_reminder reads: the local date and time of a group of medications, or those of
+    a water ring in UTC."""
     return f"{cls}.{day:%Y%m%d}.{hhmm.replace(':', '')}"
+
+
+def next_popup(first: str, popups: dict[str, int]) -> str:
+    """The id for what still waits. The desk never rings again for an id it has an answer for,
+    so when a popup was answered and something still waits, or waits again, that comes as the
+    next one. ``popups``: the id of the first popup -> the number of the last one answered."""
+    answered = popups.get(first, 0)
+    return f"{first}.{answered + 1}" if answered else first
 
 
 def tag(item_id: str) -> bytes:
@@ -325,12 +335,10 @@ def name_list(names: list[str]) -> str:
     return text
 
 
-def med_reminder(group: list[Slot], pressed: int, now: datetime) -> dict:
-    """One popup. ``pressed`` is how many medications of this date and time a popup's button
-    has answered: the desk is done with that popup, so what still waits comes as another one."""
+def med_reminder(group: list[Slot], now: datetime, popups: dict[str, int]) -> dict:
     s = group[0]
     return {
-        "id": reminder_id("med", s.day, s.time) + (f".{pressed + 1}" if pressed else ""),
+        "id": next_popup(reminder_id("med", s.day, s.time), popups),
         "rev": make_rev([s.med for s in group], now),
         "at": s.at.isoformat(),
         "title": "该吃药了",
@@ -340,10 +348,10 @@ def med_reminder(group: list[Slot], pressed: int, now: datetime) -> dict:
     }
 
 
-def water_reminder(ring: Ring, water: Water, tz: ZoneInfo, now: datetime) -> dict:
+def water_reminder(ring: Ring, water: Water, tz: ZoneInfo, now: datetime, popups: dict[str, int]) -> dict:
     cups = f"{ring.cups} / {water.goal}" if water.goal else f"{ring.cups}"
     return {
-        "id": reminder_id("water", ring.at.date(), f"{ring.at:%H:%M}"),
+        "id": next_popup(reminder_id("water", ring.at.date(), f"{ring.at:%H:%M}"), popups),
         "rev": make_rev([water], now),
         "at": ring.at.astimezone(tz).isoformat(),
         "title": "该喝水了",
@@ -362,8 +370,9 @@ def badge(waiting: int, cups: int) -> dict | None:
     return None
 
 
-def feed(meds: list[Med], water: Water | None, now: datetime, tz: ZoneInfo) -> dict:
-    """Everything the desk syncs. ``meds`` and ``water`` are only what is visible; ``now`` is UTC."""
+def feed(meds: Iterable[Med], water: Water | None, now: datetime, tz: ZoneInfo, popups: dict[str, int]) -> dict:
+    """Everything the desk syncs. ``meds`` and ``water`` are only what is visible; ``now`` is UTC;
+    ``popups``: see next_popup."""
     now = now.replace(microsecond=0)
     through = now + HORIZON
     today = now.astimezone(tz).date()
@@ -374,11 +383,10 @@ def feed(meds: list[Med], water: Water | None, now: datetime, tz: ZoneInfo) -> d
     groups: dict[tuple[date, str], list[Slot]] = {}
     for s in slots:
         groups.setdefault((s.day, s.time), []).append(s)
-    pressed = Counter(slot for m in meds for slot, entry in m.answered.items() if entry is not None)
     # timestamp(): two datetimes that share a time zone compare by wall clock, not by moment
-    listed = [(g[0].at.timestamp(), 0, med_reminder(g, pressed[slot], now)) for slot, g in groups.items()]
+    listed = [(g[0].at.timestamp(), 0, med_reminder(g, now, popups)) for g in groups.values()]
     if water:
-        listed += [(r.at.timestamp(), 1, water_reminder(r, water, tz, now)) for r in rings(water, now, tz)]
+        listed += [(r.at.timestamp(), 1, water_reminder(r, water, tz, now, popups)) for r in rings(water, now, tz)]
     listed.sort(key=lambda x: (x[0], x[1], x[2]["id"]))
     if len(listed) > MAX_REMINDERS:
         # the desk takes a missing reminder up to "through" as cancelled: stop short of the first one left out
@@ -406,15 +414,15 @@ class Press:
     at: datetime | None = None      # when it was pressed, in the caller's time zone
 
 
-def parse_reminder(value: Any) -> tuple[str, date, str] | None:
-    """A reminder id back to (class, date, HH:MM)."""
+def parse_reminder(value: Any) -> tuple[str, date, str, int] | None:
+    """A reminder id back to (class, date, HH:MM, which popup of that group)."""
     m = REMINDER_RE.fullmatch(value) if isinstance(value, str) else None
     if m is None:
         return None
-    cls, *numbers = m.groups()
-    year, month, day, hour, minute = map(int, numbers)
+    cls, *numbers = m.groups(default="1")
+    year, month, day, hour, minute, number = map(int, numbers)
     try:
-        return cls, date(year, month, day), time(hour, minute).isoformat("minutes")
+        return cls, date(year, month, day), time(hour, minute).isoformat("minutes"), number
     except ValueError:
         return None
 
@@ -453,7 +461,7 @@ def press(act: dict, meds: Iterable[Med], water: Water | None, tz: ZoneInfo) -> 
     target = parse_reminder(act.get("reminder"))
     if target is None:
         return Press("refused")
-    cls, day, hhmm = target
+    cls, day, hhmm, _ = target
     if action not in ACCEPTS[cls]:
         return Press("refused")
     at = parse_moment(act.get("at"), tz)

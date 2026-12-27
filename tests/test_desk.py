@@ -821,7 +821,7 @@ def test_deleting_the_record_brings_the_reminder_back(client, clock):  # B11
     press(client, "taken", "med.20300301.1300", pressed="2030-03-01T13:19:00+08:00")
     assert "med.20300301.1300" not in bodies(client)
     client.delete(f"/api/entries/{client.get('/api/days/2030-03-01').json()['entries'][0]['id']}")
-    assert "med.20300301.1300" in bodies(client)
+    assert "med.20300301.1300.2" in bodies(client)  # another id: the desk has an answer for the first one
 
 
 def test_the_same_rid_adds_one_record(client, db):  # B12
@@ -1100,7 +1100,7 @@ def old_database(path, version, monkeypatch, tmp_path, *statements):
 
 
 def test_version_and_upgrade(client, clock, tmp_path, monkeypatch):  # B28
-    assert client.get("/api/health").json() == {"ok": True, "schema": 4, "version": "0.3.1"}
+    assert client.get("/api/health").json() == {"ok": True, "schema": 5, "version": "0.3.1"}
     # a database from before 0.2 keeps everything it has
     path = str(tmp_path / "old.db")
     old_database(path, 2, monkeypatch, tmp_path,
@@ -1108,7 +1108,7 @@ def test_version_and_upgrade(client, clock, tmp_path, monkeypatch):  # B28
     tables = ("entries", "categories", "settings")
     before = {t: rows(path, f"SELECT * FROM {t}") for t in tables}
     with TestClient(create_app(path)) as c:
-        assert c.get("/api/health").json()["schema"] == 4
+        assert c.get("/api/health").json()["schema"] == 5
         record(c, "water", "2030-03-01")
     for t in tables:
         assert set(before[t]) <= set(rows(path, f"SELECT * FROM {t}"))
