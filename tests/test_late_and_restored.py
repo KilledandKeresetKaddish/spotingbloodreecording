@@ -1,6 +1,7 @@
 """Presses that arrive after something was changed, and databases brought back from an export.
 More cases next to test_healthy_pr8_review.py. All names and dates are made up."""
 
+import json
 import sqlite3
 from datetime import timedelta
 
@@ -70,6 +71,14 @@ def test_a_press_records_what_the_popup_said(client, two, db, change):
     change(client, a, b)
     assert send(client, shown, "2030-03-01 13:01") == "ok"
     assert written(db) == [(a, "2030-03-01", "13:01", 2.5), (b, "2030-03-01", "13:01", 1.0)]
+
+
+def test_a_popup_from_before_the_move_to_another_server(client, two, tmp_path):
+    """There the times only count from the restore on; the popup came before that."""
+    a, b, shown = two
+    c = restored(tmp_path, client.get("/api/export.json").json())
+    assert send(c, shown, "2030-03-01 13:01") == "ok"
+    assert [e["item_id"] for e in c.get("/api/days/2030-03-01").json()["entries"]] == [a, b]
 
 
 def test_a_press_for_something_that_was_deleted(client, two, db):
@@ -208,6 +217,64 @@ def test_the_morning_dose_does_not_answer_for_the_evening(client, clock, db):
     assert [e[2] for e in written(db)] == ["08:05", "22:01"]
 
 
+@pytest.mark.parametrize("how", ["set", "restored"])
+def test_what_was_set_when_the_popup_was_synced(client, clock, db, how):
+    """08:00 was still open then, and the dose written down after it was the one of 08:00. On the
+    way the times changed twice: by them alone it would have answered the evening's popup."""
+    clock.now = at("2030-03-01 07:00")
+    med = add_med(client, "药物A", "08:00", "22:00")
+    clock.now = at("2030-03-01 09:00")
+    shown = popup(client, "med.20300301.2200")
+    clock.now = at("2030-03-01 10:00")
+    record(client, med, "2030-03-01")
+    clock.now = at("2030-03-02 09:00")
+    if how == "set":
+        set_times(client, med, "22:00")
+        clock.now = at("2030-03-02 10:00")
+        set_times(client, med, "21:00", every=3)
+    else:
+        data = client.get("/api/export.json").json()
+        data["items"] = [{**i, "reminders": ["22:00"]} if i["id"] == med else i for i in data["items"]]
+        assert client.post("/api/import", json=data, params={"restore": "true"}).status_code == 200
+    assert send(client, shown, "2030-03-01 22:01") == "ok"
+    assert [e[2] for e in written(db)] == [None, "22:01"]
+
+
+@pytest.mark.parametrize("was, early, becomes, count", [
+    (1, True, {"every": 3}, 2),                         # daily then: the dose of the 2nd was the one of the 2nd
+    (2, True, {"every": 1}, 1),                         # every two days then: it was the one of the 3rd, a day early
+    (2, False, {"every": 2, "next": "2030-03-10"}, 1),  # due then, whatever comes next
+])
+def test_how_often_it_was_taken_when_the_popup_was_synced(client, clock, db, was, early, becomes, count):
+    clock.now = at("2030-03-01 08:00")
+    med = add_med(client, "药物A")
+    set_times(client, med, "22:00", every=was)
+    shown = popup(client, "med.20300303.2200")
+    if early:
+        clock.now = at("2030-03-02 21:00")
+        record(client, med, "2030-03-02", "21:00")
+    clock.now = at("2030-03-03 23:00")
+    set_times(client, med, "22:00", **becomes)
+    assert send(client, shown, "2030-03-03 22:01") == "ok" and len(written(db)) == count
+
+
+def test_replaced_settings_do_not_stay_for_ever(client, clock, db):
+    a, b = add_med(client, "药物A", "08:00"), add_med(client, "药物B", "08:00")
+    set_times(client, b, "22:00", every=2, next="2030-03-02")
+    kept = "SELECT item_id, times, remind_every FROM replaced_reminders WHERE times != '{}'"
+    since = rows(db, "SELECT since FROM item_reminders")[0][0]
+    assert rows(db, kept) == [(b, json.dumps({"08:00": since}), 1)]
+    client.delete(f"/api/items/{b}")
+    assert [r[0] for r in rows(db, "SELECT item_id FROM replaced_reminders")] == [a]
+    conn = sqlite3.connect(db)
+    conn.executemany("INSERT INTO replaced_reminders VALUES ('i_1', '{}', 1, 0, strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?))",
+                     [("-31 days",), ("-29 days",)])
+    conn.commit()
+    conn.close()
+    press(client, "ok", "med.20300301.0800")
+    assert [r[0] for r in rows(db, "SELECT item_id FROM replaced_reminders")] == [a, "i_1"]
+
+
 def test_every_few_days_and_offline(client, clock, db):
     clock.now = at("2030-03-01 12:00")
     med = add_med(client, "药物A")
@@ -316,6 +383,22 @@ def test_a_press_reads_only_what_it_needs(client, clock, db, monkeypatch):
     assert nothing == ([], None)
 
 
+@pytest.mark.parametrize("dose", [("2030-03-01", None), ("2030-03-01", "10:00")])
+def test_a_second_dose_written_down_since_the_sync(client, clock, db, dose):
+    """08:00 was settled before the sync, so the next dose is the one of 13:00: its popup is answered."""
+    clock.now = at("2030-03-01 07:00")
+    med = add_med(client, "药物A", "08:00", "13:00", "22:00")
+    record(client, med, "2030-03-01", "08:05")
+    clock.now = at("2030-03-01 09:00")
+    shown, night = (popup(client, i) for i in ("med.20300301.1300", "med.20300301.2200"))
+    clock.now = at("2030-03-01 12:50")
+    record(client, med, *dose)
+    assert list(bodies(client))[0] == "med.20300301.2200"
+    clock.now = at("2030-03-01 22:30")
+    assert send(client, shown, "2030-03-01 13:01") == "ok" and len(written(db)) == 2
+    assert send(client, night, "2030-03-01 22:01", key="k2") == "ok" and len(written(db)) == 3
+
+
 # ---------------------------------------------------------------- brought back from an export
 
 def test_restored_in_the_evening_in_toronto(client, clock, tmp_path):
@@ -339,6 +422,23 @@ def test_undoing_a_dose_after_a_restore(client, clock, tmp_path):
         assert config_item(one, med)["next"] == "2030-03-04"
         one.delete(f"/api/entries/{one.get('/api/days/2030-03-01').json()['entries'][0]['id']}")
         assert config_item(one, med)["next"] == "2030-03-01" and "med.20300301.2200" in bodies(one)
+
+
+@pytest.mark.parametrize("change", ["deleted", "edited"])
+def test_restored_where_an_older_record_is_gone(client, clock, change):
+    """It comes back behind the dose that was written down after 「下次」 was set. That one still counts."""
+    clock.now = at("2030-03-01 08:00")
+    med = add_med(client, "药物A")
+    old = record(client, med, "2030-02-28", "08:00")
+    set_times(client, med, "22:00", every=3, next="2030-03-01")
+    record(client, med, "2030-03-01", "09:00")
+    data = client.get("/api/export.json").json()
+    if change == "deleted":
+        client.delete(f"/api/entries/{old['id']}")
+    else:
+        client.patch(f"/api/entries/{old['id']}", json={"time": "08:30"})
+    r = client.post("/api/import", json=data, params={"restore": "true"})
+    assert r.json()["entries"] == 1 and config_item(client, med)["next"] == "2030-03-04"
 
 
 def test_doses_taken_since_the_backup_count(client, clock, tmp_path):

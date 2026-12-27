@@ -438,19 +438,20 @@ def parse_moment(value: Any, tz: ZoneInfo) -> datetime | None:
 
 
 def as_shown(med: Med, day: date, hhmm: str, synced: datetime) -> Med:
-    """A medication as the popup for this slot had it: due that day, at that time, whatever was
-    set since. It was right when it was synced, so only a record written after that can have
-    answered it; one that an earlier popup's button wrote was about that dose."""
+    """A medication, with what was set when this slot's popup was synced, as the popup had it:
+    due that day, at that time. What an earlier popup's button wrote down since the sync was
+    about that dose and does not answer this one."""
     times = {**med.times, hhmm: LONG_AGO}
     pressed = set(med.answered.values())
     doses = tuple(d for d in med.doses
-                  if d.written >= synced and (dose_day(d, times) >= day or d.id not in pressed))
-    return replace(med, times=times, doses=doses, start=day, after=0)
+                  if d.written < synced or dose_day(d, times) >= day or d.id not in pressed)
+    return replace(med, times=times, doses=doses, start=day)
 
 
 def press(act: dict, meds: Iterable[Med], water: Water | None, tz: ZoneInfo) -> Press:
     """What one pressed button means. The order of the checks is the spec's table.
-    ``meds`` are all of them, ``water`` is None while it is hidden.
+    ``meds`` are all of them, as they were set when the popup was synced; ``water`` is None
+    while it is hidden.
 
     A press can arrive days later, after changes made elsewhere. The popup's rev says what
     was confirmed, so exactly that is recorded: nothing more, nothing less, and as much.

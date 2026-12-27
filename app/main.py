@@ -47,7 +47,7 @@ LEVEL_MAX = 9.9
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$", re.ASCII)
 RID_RE = re.compile(r"[A-Za-z0-9_-]{8,64}")
-DESK_KEY_DAYS = 30  # how long seen button presses and X-Rid values are remembered
+DESK_KEY_DAYS = 30  # how long seen button presses, X-Rid values and replaced reminder settings are remembered
 EXPORT_FORMAT = "health-log"
 EXPORT_VERSION = 1
 
@@ -471,6 +471,25 @@ def save_interval(conn: sqlite3.Connection, item_id: str, every: int, start: dat
                  (every, start.isoformat() if every > 1 else None, after, item_id))
 
 
+def keep_settings(conn: sqlite3.Connection, item_id: str) -> None:
+    """Before the reminders of a medication are set anew, for as_set."""
+    times = conn.execute("SELECT time, since FROM item_reminders WHERE item_id = ?", (item_id,))
+    conn.execute("INSERT INTO replaced_reminders (item_id, times, remind_every, remind_after, until)"
+                 " SELECT id, ?, remind_every, remind_after, ? FROM items WHERE id = ?",
+                 (json.dumps({r["time"]: r["since"] for r in times}), utc_text(utc_now()), item_id))
+
+
+def as_set(conn: sqlite3.Connection, meds: list[desk.Med], moment: datetime) -> list[desk.Med]:
+    """These medications with what was set about their reminders at that moment: a press can
+    arrive days later, when it is something else. Every change kept what it replaced."""
+    was: dict[str, sqlite3.Row] = {}
+    for r in conn.execute("SELECT * FROM replaced_reminders WHERE until > ? ORDER BY until, rowid", (utc_text(moment),)):
+        was.setdefault(r["item_id"], r)
+    return [m if m.id not in was else replace(
+        m, times={t: datetime.fromisoformat(since) for t, since in json.loads(was[m.id]["times"]).items()},
+        every=was[m.id]["remind_every"], after=was[m.id]["remind_after"]) for m in meds]
+
+
 def restore_intervals(conn: sqlite3.Connection, intervals: dict[str, tuple[int, date, float]],
                       ids: dict[int, int], last_dose: dict[str, str]) -> None:
     """The last step of an import, when its entries are in. ``intervals`` has for each medication
@@ -478,11 +497,13 @@ def restore_intervals(conn: sqlite3.Connection, intervals: dict[str, tuple[int, 
     turns the file's entry ids into the ones here."""
     for item_id, (every, start, limit) in intervals.items():
         save_interval(conn, item_id, every, start, max((new for old, new in ids.items() if old <= limit), default=0))
-    # doses taken here since the backup was made count as well, although their ids can be older
+    # These count as well, although their ids can be lower: doses taken here since the backup was
+    # made, and the file's later ones when an earlier one was gone here and had to be added again.
     for med in medications(conn, ZoneInfo("UTC"), utc_now().date(), hidden=True):
         if med.id in intervals and med.every > 1:
-            newer = [desk.dose_day(d, med.times) for d in med.doses
-                     if d.id <= med.after and d.day.isoformat() > last_dose.get(med.id, "")]
+            later = {new for old, new in ids.items() if old > intervals[med.id][2]}
+            newer = [desk.dose_day(d, med.times) for d in med.doses if d.id <= med.after
+                     and (d.id in later or d.day.isoformat() > last_dose.get(med.id, ""))]
             if newer:
                 save_interval(conn, med.id, med.every, max(med.start, max(newer) + med.every * DAY), med.after)
 
@@ -579,8 +600,9 @@ def insert_entry(conn: sqlite3.Connection, d: date, item_id: str, value: float |
 
 
 def forget_old_keys(conn: sqlite3.Connection) -> None:
-    conn.execute("DELETE FROM desk_keys WHERE at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)",
-                 (f"-{DESK_KEY_DAYS} days",))
+    for table, column in (("desk_keys", "at"), ("replaced_reminders", "until")):
+        conn.execute(f"DELETE FROM {table} WHERE {column} < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)",
+                     (f"-{DESK_KEY_DAYS} days",))
 
 
 def seen_key(conn: sqlite3.Connection, key: str) -> str | None:
@@ -598,8 +620,11 @@ def carry_out(conn: sqlite3.Connection, act: dict, tz: ZoneInfo) -> str:
     """Do what a pressed button asks for. Returns ok, stale or refused."""
     # only what the popup was about, and only from around its own day on
     cls, day, hhmm, number = desk.parse_reminder(act.get("reminder")) or (None, None, None, 0)
-    press = desk.press(act, medications(conn, tz, day, hidden=True) if cls == "med" else [],
-                       water_state(conn, tz, day - DAY) if cls == "water" else None, tz)
+    meds = medications(conn, tz, day, hidden=True) if cls == "med" else []
+    rev = desk.read_rev(act.get("rev"))
+    if rev:
+        meds = as_set(conn, meds, rev[0])
+    press = desk.press(act, meds, water_state(conn, tz, day - DAY) if cls == "water" else None, tz)
     entries: list[int | None] = [None] * len(press.settled)
     if press.status == "taken":
         settings, time = load_settings(conn), press.at.strftime("%H:%M")
@@ -776,7 +801,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         count = conn.execute("SELECT COUNT(*) FROM entries WHERE item_id = ?", (item_id,)).fetchone()[0]
         if count and not with_entries:
             bad(f"这个项目有 {count} 条记录，要连记录一起删", 409)
-        for table in ("entries", "item_reminders", "reminder_done"):
+        for table in ("entries", "item_reminders", "reminder_done", "replaced_reminders"):
             conn.execute(f"DELETE FROM {table} WHERE item_id = ?", (item_id,))
         conn.execute("DELETE FROM items WHERE id = ?", (item_id,))
         conn.execute("INSERT OR IGNORE INTO deleted_items (id) VALUES (?)", (item_id,))
@@ -908,6 +933,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         start = parse_date(body.next, "next") if body.next is not None and every > 1 else None
         if start and not today <= start <= today + 366 * DAY:
             bad("「下次」要在今天到一年以内", 422)
+        keep_settings(conn, item_id)
         save_times(conn, item_id, times)
         if start or every != item["remind_every"]:
             if start is None:  # counted from the last dose there is, but not in the past
@@ -1199,6 +1225,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
                             conn.execute("UPDATE items SET options = ? WHERE id = ?",
                                          (clean_options(kind, i["options"]), item_id))
                 if (row is None or restore) and get_item(conn, item_id)["kind"] == "medication":
+                    if row is not None:
+                        keep_settings(conn, item_id)
                     if i.get("reminders") is not None:  # exports before 0.2 have none
                         save_times(conn, item_id, clean_times(i["reminders"]))
                     if i.get("every") is not None:  # before 0.3 neither
