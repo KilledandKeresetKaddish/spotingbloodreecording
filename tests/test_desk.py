@@ -138,6 +138,7 @@ def test_feed_format(client, clock):  # B1
     # only the reminders are here so far: no small window, so nothing opens one
     assert data["windows"] == []
     taken = [{"id": "taken", "label": "都吃了"}]
+    assert all(1 <= len(r.pop("rev")) <= 64 for r in data["reminders"])  # what is in it: see "a press that arrives late"
     assert data["reminders"][:3] == [
         {"id": "med.20300301.1300", "at": "2030-03-01T13:00:00+08:00", "title": "该吃药了", "body": "药物A、药物B",
          "actions": taken, "late": 240},
@@ -150,7 +151,9 @@ def test_feed_format(client, clock):  # B1
 
     clock.now = at("2030-03-01 13:20")
     remind_water(client, goal=8)
-    assert waters(client)[0] == {
+    ring = waters(client)[0]
+    assert 1 <= len(ring.pop("rev")) <= 64
+    assert ring == {
         "id": "water.20300301.0720", "at": "2030-03-01T15:20:00+08:00", "title": "该喝水了", "body": "今天 2 / 8 杯",
         "actions": [{"id": "drink", "label": "喝了 +1"}, {"id": "skip", "label": "跳过"}], "late": 120}
 
@@ -343,7 +346,8 @@ def test_snooze(client, due, db):  # row 4
 @pytest.mark.parametrize("reminder", [
     "", "med", "med.20300301", "med.20300301.1300 ", "med.20300301.1300\n", "MED.20300301.1300", "tea.20300301.1300",
     "med.2030030１.1300", "med.20300230.1300", "med.20301301.1300", "med.00010101.1300", "med.99991231.1300",
-    "med.20300301.2400", "med.20300301.1360", "water.00010101.0000", None, 5, ["med.20300301.1300"]])
+    "med.20300301.2400", "med.20300301.1360", "water.00010101.0000", None, 5, ["med.20300301.1300"],
+    "med.20300301.1300.", "med.20300301.1300.x", "med.20300301.1300.1000", "med.20300301.1300.2.2"])
 def test_act_on_something_that_is_not_a_reminder(client, due, db, reminder):  # row 5
     check_only_the_key(client, db, "refused", "taken", reminder)
 
@@ -1096,7 +1100,7 @@ def old_database(path, version, monkeypatch, tmp_path, *statements):
 
 
 def test_version_and_upgrade(client, clock, tmp_path, monkeypatch):  # B28
-    assert client.get("/api/health").json() == {"ok": True, "schema": 4, "version": "0.3.0"}
+    assert client.get("/api/health").json() == {"ok": True, "schema": 4, "version": "0.3.1"}
     # a database from before 0.2 keeps everything it has
     path = str(tmp_path / "old.db")
     old_database(path, 2, monkeypatch, tmp_path,

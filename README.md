@@ -94,7 +94,7 @@ docker compose exec health python -c "import sqlite3; sqlite3.connect('/data/hea
 
 ## 数据格式
 
-导出的 JSON 是 `format: "health-log"`、`version: 1`，里面有 `settings`、`categories`、`items`、`entries`。别的 app 的数据先转成这个格式，再从设置页导入（合并，不用勾「从备份还原」）。
+导出的 JSON 是 `format: "health-log"`、`version: 1`，里面有 `settings`、`categories`、`items`、`entries`。别的 app 的数据先转成这个格式，再从设置页导入（合并，不用勾「从备份还原」）。换服务器或者从备份恢复时勾上它，设置、顺序和提醒也一起回来。
 
 Ovumcy：
 
@@ -118,7 +118,7 @@ python tools/flo_to_healthlog.py flo-export.json health-log-import.json --before
 app/
   main.py        API 和网页
   cycles.py      周期、预测、排卵期的规则（纯函数，好测）
-  desk.py        小修桌面的提醒单、按键、认领（纯函数）
+  desk.py        小修桌面的提醒单、按键（纯函数）
   db.py          SQLite 连接和迁移
   seed.py        默认的分类、项目、设置
   migrations/    数据库结构
