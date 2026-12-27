@@ -59,6 +59,11 @@ function h(tag, props, ...children) {
       else el.setAttribute(k, v === true ? '' : String(v));
     }
   }
+  return add(el, ...children);
+}
+
+// append that skips null and false (Element.append would print them), for optional parts
+function add(el, ...children) {
   for (const c of children.flat(Infinity)) {
     if (c != null && c !== false) el.append(c instanceof Node ? c : String(c));
   }
@@ -97,7 +102,19 @@ async function api(path, { method = 'GET', body, query } = {}) {
     } catch { /* not JSON */ }
     throw new Error(detail);
   }
+  if (method !== 'GET') tellDesk();
   return res.json();
+}
+
+// Opened inside 小修桌面: say that something changed, so its popups follow at once instead
+// of at the next sync. Several writes in a row count as one, 2 seconds after the last.
+let deskTimer = null;
+function tellDesk() {
+  if (typeof window.__xiuDesk?.refresh !== 'function') return;
+  clearTimeout(deskTimer);
+  deskTimer = setTimeout(async () => {
+    try { await window.__xiuDesk.refresh(); } catch { /* it syncs by itself every few minutes */ }
+  }, 2000);
 }
 
 function track(promise) {
@@ -695,7 +712,7 @@ function resultSheet(item, date, entry, list, preset) {
       text: note.value,
     });
     const others = (list || []).filter((e) => !entry || e.id !== entry.id);
-    body.append(
+    add(body,
       numeric && options.length ? seg : null, valuePane, choicePane,
       group('测试时间', time, 'sheet-time', entry ? null : '默认是现在'),
       group('备注', note, 'sheet-note'),
@@ -748,7 +765,7 @@ function amountSheet(item, date, entry, list) {
     const time = h('input', { id: 'sheet-time', class: 'field', type: 'time', value: entry ? (entry.time || '') : (water ? '' : nowTime()) });
     const note = h('textarea', { id: 'sheet-note', class: 'field', rows: 2, maxlength: 4000, value: entry?.text || '' });
     const others = (list || []).filter((e) => !entry || e.id !== entry.id);
-    body.append(
+    add(body,
       group(`量${unit ? `（${unit}）` : ''}`, h('div', { class: 'block' }, water ? amount : stepper(amount, 0.5, 0.5, 100000), quick), 'sheet-amount'),
       group(water ? '时间（可以不填）' : '时间', time, 'sheet-time'),
       water ? null : group('备注', note, 'sheet-note'),
@@ -1039,7 +1056,8 @@ function categoryEditor() {
           () => api(`api/categories/${c.id}`, { method: 'PATCH', body: { hidden: c.hidden } })),
       }, c.hidden ? '显示' : '隐藏'));
     const items = c.items.map((it, k) => h('div', { class: `item-row${it.hidden ? ' is-hidden' : ''}` },
-      h('button', { type: 'button', class: 'grow', onclick: () => itemSheet(c, it) }, it.name, h('span', { class: 'kind' }, KIND_NAMES[it.kind] || '开关')),
+      h('button', { type: 'button', class: 'grow', onclick: () => itemSheet(c, it) }, it.name, h('span', { class: 'kind' }, KIND_NAMES[it.kind] || '开关'),
+        it.reminders.length ? h('span', { class: 'kind times' }, it.reminders.join(' ')) : null),
       h('button', { type: 'button', class: 'mini', 'aria-label': `${it.name} 上移`, disabled: k === 0, onclick: () => moveItem(k, -1) }, icon('up', 16)),
       h('button', { type: 'button', class: 'mini', 'aria-label': `${it.name} 下移`, disabled: k === c.items.length - 1, onclick: () => moveItem(k, 1) }, icon('down', 16)),
       ['period', 'flow'].includes(it.role) ? null : h('button', {
@@ -1058,7 +1076,7 @@ function nameSheet(title, current, run, cat) {
     const canDelete = cat && !cat.builtin && !cat.items.length;
     const note = cat && !cat.builtin && cat.items.length
       ? h('span', { class: 'hint' }, '分类里还有项目，把它们删掉或移到别的分类之后，才能删这个分类。') : null;
-    body.append(group('名字', input, 'sheet-name'), note, err, sheetButtons({
+    add(body, group('名字', input, 'sheet-name'), note, err, sheetButtons({
       deleteText: '删除这个分类',
       onDelete: canDelete ? () => save(`已删除 · ${cat.name}`, () => api(`api/categories/${cat.id}`, { method: 'DELETE' })) : null,
       onDone: () => save('已保存', () => run(input.value)),
@@ -1082,6 +1100,46 @@ function deleteItem(item, save) {
   });
 }
 
+// daily reminder times of one item. Every change is saved at once; 完成 is not needed for it
+const MAX_REMINDER_TIMES = 6;
+
+function reminderGroup(item) {
+  const note = h('p', { class: 'error', role: 'alert' });
+  const row = h('div', { class: 'chips' });
+  const lock = (on) => row.querySelectorAll('button, input').forEach((el) => { el.disabled = on; });
+  const put = async (next) => {
+    note.textContent = '';
+    lock(true); // one change at a time
+    try {
+      const saved = await api(`api/items/${item.id}/reminders`, { method: 'PUT', body: { times: next } });
+      item.reminders = saved.reminders; // so opening this sheet again starts from here
+      paint();
+      render(); // the list behind the sheet shows the times too
+    } catch (e) {
+      note.textContent = e.message;
+      lock(false); // what was typed is still there to try again
+    }
+  };
+  const paint = () => {
+    const times = item.reminders;
+    const full = times.length >= MAX_REMINDER_TIMES;
+    const input = h('input', { id: 'sheet-reminder', class: 'field', type: 'time' });
+    const addTime = () => {
+      if (!input.value) input.focus();
+      else if (times.includes(input.value)) note.textContent = '这个钟点已经有了';
+      else put([...times, input.value]);
+    };
+    row.replaceChildren(
+      ...times.map((t) => h('span', { class: 'chip on-bg time-chip' }, t,
+        h('button', { type: 'button', 'aria-label': `去掉 ${t}`, onclick: () => put(times.filter((x) => x !== t)) }, '×'))),
+      full ? h('span', { class: 'hint' }, `最多 ${MAX_REMINDER_TIMES} 个`)
+        : h('span', { class: 'time-new' }, input, h('button', { type: 'button', class: 'chip dashed', onclick: addTime }, '＋ 加上')));
+  };
+  paint();
+  return h('div', { class: 'field-group' }, h('label', { for: 'sheet-reminder' }, '每天提醒'), row, note,
+    h('span', { class: 'hint' }, '到点时在小修桌面上弹提醒。按电脑当时所在的时区算'));
+}
+
 function itemSheet(cat, item) {
   openSheet(item ? `改 · ${item.name}` : `${cat.name} · 添加项目`, null, ({ body, err, save }) => {
     const name = h('input', { id: 'sheet-name', class: 'field wide', maxlength: 40, value: item?.name || '' });
@@ -1102,10 +1160,10 @@ function itemSheet(cat, item) {
     };
     kind.addEventListener('change', paint);
     paint();
-    body.append(
+    add(body,
       group('名字', name, 'sheet-name'),
       group('类型', kind, 'sheet-kind', item ? '类型建好后不能改' : '勾选=点一下打勾；药物=量+时间，一天可以多次；等级=1–4 级；结果=阴/阳这类'),
-      unitGroup, amountGroup, optionsGroup,
+      unitGroup, amountGroup, item?.remindable ? reminderGroup(item) : null, optionsGroup,
       item && !item.deletable ? h('span', { class: 'hint' }, '这个是算周期用的，可以改名、排序，不能删除。') : null,
       item && item.deletable && item.entries ? h('span', { class: 'hint' }, `已经有 ${item.entries} 条记录`) : null,
       err,
