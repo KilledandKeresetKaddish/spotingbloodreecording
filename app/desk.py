@@ -310,24 +310,21 @@ def tag(item_id: str) -> bytes:
 
 def make_rev(items: list[Med | Water], now: datetime) -> str | None:
     """When a popup was synced and what its button will record: a tag and an amount for each
-    item. When that does not fit, the tags alone; from the 12th item on, nothing. Encoded,
+    item. None when that does not fit: about 9 amounts like "1", 6 like "2.5". Encoded,
     because amounts are not for the desk to read."""
-    for amounts in (True, False):
-        listed = b"\n".join(tag(x.id) + (b"%.15g" % x.amount if amounts else b"") for x in items)
-        text = urlsafe_b64encode(int(now.timestamp()).to_bytes(4, "big") + listed)
-        if len(text) <= MAX_REV:
-            return text.decode()
-    return None
+    listed = b"\n".join(tag(x.id) + b"%.15g" % x.amount for x in items)
+    text = urlsafe_b64encode(int(now.timestamp()).to_bytes(4, "big") + listed).decode()
+    return text if len(text) <= MAX_REV else None
 
 
-def read_rev(value: Any) -> tuple[datetime, dict[bytes, float | None]] | None:
-    """A rev back to the moment of the sync and {tag: amount, if it is there}. None when the
-    popup had no rev; one that was not made here gives tags that no item has."""
+def read_rev(value: Any) -> tuple[datetime, dict[bytes, float]] | None:
+    """A rev back to the moment of the sync and {tag: amount}. None when the popup had no rev;
+    one that was not made here gives tags that no item has."""
     if not isinstance(value, str):
         return None
     try:
         raw = urlsafe_b64decode(value)
-        listed = {m[1]: float(m[2]) if m[2] else None for m in re.finditer(rb"(?s)(...)([^\n]*)\n?", raw[4:])}
+        listed = {m[1]: float(m[2]) for m in re.finditer(rb"(?s)(...)([^\n]*)\n?", raw[4:])}
     except ValueError:
         return LONG_AGO, {}
     return datetime.fromtimestamp(int.from_bytes(raw[:4], "big"), timezone.utc), listed
@@ -344,13 +341,15 @@ def name_list(names: list[str]) -> str:
 
 def med_reminder(group: list[Slot], now: datetime, popups: dict[str, int]) -> dict:
     s = group[0]
+    rev = make_rev([s.med for s in group], now)
     return {
         "id": next_popup(reminder_id("med", s.day, s.time), popups),
-        "rev": make_rev([s.med for s in group], now),
+        "rev": rev,
         "at": s.at.isoformat(),
         "title": "该吃药了",
         "body": name_list([s.med.name + ("（上次没记）" if s.again else "") for s in group]),
-        "actions": MED_ACTIONS,
+        # one click for all of them only if it can say what it confirmed; otherwise just 「挑着记」
+        "actions": MED_ACTIONS if rev else MED_ACTIONS[1:],
         "open": WINDOW["id"],
         "late": MED_LATE,
     }
@@ -420,7 +419,7 @@ class Press:
     result: str                     # "ok", "stale" or "refused"
     settled: tuple[tuple[str, date, str, float], ...] = ()  # (item id, date, HH:MM as in the reminder's id, amount)
     status: str | None = None       # "taken" (write a record for each) or "skipped"
-    at: datetime | None = None      # when it was pressed, in the caller's time zone
+    at: datetime | None = None      # when it was pressed, by the clocks where that was
 
 
 def parse_reminder(value: Any) -> tuple[str, date, str, int] | None:
@@ -437,19 +436,21 @@ def parse_reminder(value: Any) -> tuple[str, date, str, int] | None:
 
 
 def parse_moment(value: Any, tz: ZoneInfo) -> datetime | None:
-    """An ISO time that names its own time zone, moved to the caller's."""
+    """An ISO time that names its own time zone, by the clocks there. One in UTC does not say
+    where it was: by the caller's clocks."""
     try:
         at = datetime.fromisoformat(value) if isinstance(value, str) else None
-        at = at.astimezone(tz) if at is not None and at.tzinfo is not None else None
+        if at is not None and at.tzinfo and not at.utcoffset():
+            at = at.astimezone(tz)
     except (ValueError, OverflowError):
         return None
-    return at if at is not None and 2000 <= at.year < 2100 else None
+    return at if at is not None and at.tzinfo and 2000 <= at.year < 2100 else None
 
 
 def zone_of(day: date, hhmm: str, due: datetime | None, tz: ZoneInfo) -> tzinfo:
     """Where the computer was when a medication's popup was synced: its id says what the clocks
     there showed at the moment it was due. The press can arrive from somewhere else."""
-    ahead = wall(day, hhmm) - due.replace(tzinfo=None) if due else None
+    ahead = wall(day, hhmm) - due.astimezone(timezone.utc).replace(tzinfo=None) if due else None
     return timezone(ahead) if ahead is not None and abs(ahead) <= timedelta(hours=14) else tz
 
 
@@ -491,14 +492,14 @@ def press(act: dict, meds: Iterable[Med], water: Water | None, tz: ZoneInfo) -> 
     if at is None:
         return Press("refused")
     rev = read_rev(act.get("rev"))
-    there = zone_of(day, hhmm, parse_moment(act.get("due"), timezone.utc), tz)
+    there = zone_of(day, hhmm, parse_moment(act.get("due"), tz), tz)
     group: list = [water] if water else []
     if cls == "med" and rev:
         group = [as_shown(m, day, hhmm, rev[0], there) for m in meds]
-    elif cls == "med":  # a popup from before 0.3.1, or a very long one: as things are now
+    elif cls == "med":  # a popup from before 0.3.1: as things are now
         group = [m for m in meds if hhmm in m.times and not m.hidden]
     if rev:
-        group = [replace(x, amount=rev[1][tag(x.id)] or x.amount) for x in group if tag(x.id) in rev[1]]
+        group = [replace(x, amount=rev[1][tag(x.id)]) for x in group if tag(x.id) in rev[1]]
     if not group:  # nothing that was on the popup is there any more
         return Press("stale")
     if action in ("pick", "ok"):  # seen, nothing recorded: the group keeps waiting
