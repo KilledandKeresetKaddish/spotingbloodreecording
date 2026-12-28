@@ -473,6 +473,7 @@ def test_a_lost_answer_and_the_next_day(window, clock, now, db, offline):
     clock.now += timedelta(days=1)
     if not offline:
         look_again(window)
+        window.wait_for_function("() => document.querySelector('#say').textContent === ''")
         window.get_by_text("今天还没喝").wait_for()
     window.clock.set_system_time(clock.now)
     drink.click()
@@ -481,6 +482,39 @@ def test_a_lost_answer_and_the_next_day(window, clock, now, db, offline):
     window.get_by_role("button", name="撤销").click()
     window.get_by_text("今天还没喝").wait_for()
     assert entries(db) == yesterday
+
+
+def test_a_click_that_may_still_arrive(window, db):
+    """Looked again and nothing is there. The first one can still be on its way: the next click
+    is that one again."""
+    sent = []
+    window.on("request", lambda r: r.method == "POST" and sent.append((r.headers["x-rid"], r.post_data)))
+    window.route("**/api/entries", lambda route: route.abort(), times=1)
+    drink = window.get_by_role("button", name="喝水 +1")
+    drink.click()
+    window.get_by_text("没连上，再点一次").wait_for()
+    window.route("**/api/desk/today", lambda route: route.abort(), times=1)
+    for event in ("requestfailed", "requestfinished"):  # whether or not looking again works
+        with window.expect_event(event, lambda r: r.url.endswith("/api/desk/today")):
+            look_again(window)
+        window.wait_for_timeout(100)
+        assert window.locator("#say").text_content() == "没连上，再点一次"
+    drink.click()
+    window.get_by_text("今天 1 杯").wait_for()
+    assert len(sent) == 2 and sent[0] == sent[1] and len(entries(db)) == 1
+
+
+def test_a_lost_answer_and_deleted_before_the_page_saw_it(window, client, db):
+    drink = window.get_by_role("button", name="喝水 +1")
+    lose_the_answer(window, drink)
+    client.delete(f"/api/entries/{rows(db, 'SELECT id FROM entries')[0][0]}")
+    drink.click()  # the same click: that cup was deleted
+    window.get_by_text("这一条已经撤销了").wait_for()
+    window.wait_for_function("() => !document.querySelector('#drink').disabled")
+    assert entries(db) == []
+    drink.click()  # and this is a new one
+    window.get_by_text("今天 1 杯").wait_for()
+    assert len(entries(db)) == 1
 
 
 def test_a_lost_answer_and_the_same_number_again(window, client, db):
@@ -535,13 +569,20 @@ def test_done_but_the_page_does_not_refresh(window, client, db, undone):
     assert len(entries(db)) == (0 if undone else 1)
     assert window.locator("#undo").is_visible() == (not undone)
     if not undone:  # the undo is gone after 8 seconds, the old number is not
-        window.clock.fast_forward(9000)
+        with window.expect_event("requestfailed"):
+            window.clock.fast_forward(5000)
+        window.wait_for_timeout(100)
+        window.clock.fast_forward(3500)
         window.locator("#undo").wait_for(state="hidden")
         assert window.locator("#say").text_content().startswith("数字还没刷新。没连上")
         window.unroute_all()
         look_again(window)
         window.get_by_text("今天 1 杯").wait_for()
         assert window.locator("#say").text_content() == ""
+        window.route("**/api/desk/today", lambda route: route.abort())  # later on the number is right
+        look_again(window)
+        window.locator("#say", has_text="没连上").wait_for()
+        assert window.locator("#say").text_content() == "没连上，过一分钟自己再试"
     else:
         window.unroute_all()
         window.clock.fast_forward(5000)
