@@ -312,7 +312,7 @@ def make_rev(items: list[Med | Water], now: datetime) -> str | None:
 
 def read_rev(value: Any) -> tuple[datetime, dict[bytes, float]] | None:
     """A rev back to the moment of the sync and {tag: amount}. None when the popup had no rev;
-    one that was not made here gives tags that no item has."""
+    one with too many to name, or not made here, gives no tags that an item has."""
     if not isinstance(value, str):
         return None
     try:
@@ -337,7 +337,7 @@ def med_reminder(group: list[Slot], now: datetime, popups: dict[str, int]) -> di
     rev = make_rev([s.med for s in group], now)
     return {
         "id": next_popup(reminder_id("med", s.day, s.time), popups),
-        "rev": rev,
+        "rev": rev or make_rev([], now),
         "at": s.at.isoformat(),
         "title": "该吃药了",
         "body": name_list([s.med.name + ("（上次没记）" if s.again else "") for s in group]),
@@ -482,6 +482,8 @@ def press(act: dict, meds: Iterable[Med], water: Water | None, tz: ZoneInfo) -> 
     if at is None:
         return Press("refused")
     rev = read_rev(act.get("rev"))
+    if rev and not rev[1] and action in ("pick", "ok"):  # one with too many to name, only looked at
+        rev = None
     there = zone_of(day, hhmm, parse_moment(act.get("due"), tz), tz)
     group: list = [water] if water else []
     if cls == "med" and rev:

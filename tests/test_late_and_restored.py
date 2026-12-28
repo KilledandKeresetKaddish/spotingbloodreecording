@@ -450,13 +450,15 @@ def test_a_popup_with_many_names(client, clock, db, many, amount, fits):
     clock.now = at("2030-03-01 11:00")
     on_it = [add_med(client, f"药物{k}", "13:00", default_value=amount) for k in range(many)]
     shown = popup(client, "med.20300301.1300")
-    assert ("taken" in [a["id"] for a in shown.get("actions", [])]) == (shown["rev"] is not None) == fits
-    assert len(shown["rev"] or "") <= 64 and shown.get("actions") != []
+    assert ("taken" in [a["id"] for a in shown.get("actions", [])]) == fits
+    assert len(shown["rev"]) <= 64 and shown.get("actions") != []
     add_med(client, "药物Z", "13:00")
     for item_id in on_it:
         client.patch(f"/api/items/{item_id}", json={"default_value": 7})
-    assert send(client, shown, "2030-03-01 13:01", "taken" if fits else "ok") == "ok"
+    # pressed all the same, on an older popup of that id: it does not say what was on it
+    assert send(client, shown, "2030-03-01 13:01") == ("ok" if fits else "stale")
     assert [(e[0], e[3]) for e in written(db)] == [(item_id, amount) for item_id in on_it if fits]
+    assert send(client, shown, "2030-03-01 13:02", "ok", key="k2") == "ok"
 
 
 def test_an_amount_comes_back_exactly():
