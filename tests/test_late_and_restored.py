@@ -298,7 +298,8 @@ def test_the_evening_of_a_day_it_was_taken(client, clock, db):
 @pytest.mark.parametrize("again", [True, False])
 def test_pressed_on_the_way_to_another_time_zone(client, clock, db, again):
     """Every two days from the 1st. Pressed in Shanghai on the 2nd (asked again) or on the 3rd;
-    it arrives from Toronto, where it still was the day before."""
+    it arrives from Toronto, where it still was the day before. It keeps the day and the hour
+    of the place where it was pressed, as a record made there in the page does."""
     clock.now = at("2030-03-01 07:00")
     med = add_med(client, "药物A")
     set_times(client, med, "08:00", every=2)
@@ -310,7 +311,7 @@ def test_pressed_on_the_way_to_another_time_zone(client, clock, db, again):
     # the desk may write the moment it was due in any zone
     shown["at"] = at(f"2030-03-{day} 08:00").astimezone(timezone.utc).isoformat()
     assert send(client, shown, f"2030-03-{day} 08:01", headers=TORONTO) == "ok"
-    assert [e[1:3] for e in written(db)] == [("2030-03-01" if again else "2030-03-02", "19:01")]
+    assert [e[1:3] for e in written(db)] == [(f"2030-03-{day}", "08:01")]
 
 
 @pytest.mark.parametrize("headers", [SHANGHAI, TORONTO])
@@ -348,6 +349,24 @@ def test_replaced_settings_do_not_stay_for_ever(client, clock, db):
     conn.close()
     press(client, "ok", "med.20300301.0800")
     assert [r[0] for r in rows(db, "SELECT item_id FROM replaced_reminders")] == [a, "i_1"]
+
+
+@pytest.mark.parametrize("pressed, day, time", [
+    ("2030-03-01T22:30:00+08:00", "2030-03-01", "22:30"),   # by the clocks in Shanghai
+    ("2030-03-01T09:30:00-05:00", "2030-03-01", "09:30"),   # in Toronto already
+    ("2030-03-02T09:30:00+13:00", "2030-03-02", "09:30"),   # a day ahead of where it arrives
+    ("2030-03-01T14:30:00Z", "2030-03-01", "09:30"),        # does not say where: where it arrives
+    ("2030-03-01T14:30:00+00:00", "2030-03-01", "09:30")])
+def test_a_press_keeps_its_own_day_and_hour(client, clock, db, pressed, day, time):
+    clock.now = at("2030-03-01 13:00")
+    remind_water(client)
+    med = add_med(client, "药物A", "22:00")
+    shown, ring = popup(client, "med.20300301.2200"), waters(client)[0]
+    clock.now = at("2030-03-02 09:00")
+    for r, action in ((shown, "taken"), (ring, "drink")):
+        answer = press(client, action, r["id"], action, pressed, TORONTO, due=r["at"], rev=r["rev"])
+        assert answer.json() == {"result": "ok"}
+    assert [e[:3] for e in written(db)] == [(med, day, time), ("water", day, time)]
 
 
 def test_every_few_days_and_offline(client, clock, db):
@@ -424,21 +443,20 @@ def test_which_skip_the_count_goes_from(client, clock, db):
     assert waters(client)[0]["at"] == "2030-03-01T17:08:00+08:00"
 
 
-@pytest.mark.parametrize("many, amount, names, amounts", [
-    (9, 1, True, True), (10, 1, True, False), (4, 1000.5, True, True), (5, 1000.5, True, False),
-    (11, 1, True, False), (12, 1, False, False)])
-def test_a_popup_with_many_names(client, clock, db, many, amount, names, amounts):
-    """64 characters hold the names of 11 medications; the amounts only when there is room."""
+@pytest.mark.parametrize("many, amount, fits", [
+    (9, 1, True), (10, 1, False), (6, 2.5, True), (7, 2.5, False), (4, 1000.5, True), (5, 1000.5, False)])
+def test_a_popup_with_many_names(client, clock, db, many, amount, fits):
+    """One click for all of them only as long as 64 characters can say what it confirmed."""
     clock.now = at("2030-03-01 11:00")
     on_it = [add_med(client, f"药物{k}", "13:00", default_value=amount) for k in range(many)]
     shown = popup(client, "med.20300301.1300")
-    assert (shown["rev"] is not None) == names and len(shown["rev"] or "") <= 64
-    later = add_med(client, "药物Z", "13:00")
+    assert ("taken" in [a["id"] for a in shown.get("actions", [])]) == (shown["rev"] is not None) == fits
+    assert len(shown["rev"] or "") <= 64 and shown.get("actions") != []
+    add_med(client, "药物Z", "13:00")
     for item_id in on_it:
         client.patch(f"/api/items/{item_id}", json={"default_value": 7})
-    assert send(client, shown, "2030-03-01 13:01") == "ok"
-    assert [(e[0], e[3]) for e in written(db)] == \
-        [(item_id, amount if amounts else 7.0) for item_id in on_it] + ([] if names else [(later, 1.0)])
+    assert send(client, shown, "2030-03-01 13:01", "taken" if fits else "ok") == "ok"
+    assert [(e[0], e[3]) for e in written(db)] == [(item_id, amount) for item_id in on_it if fits]
 
 
 def test_an_amount_comes_back_exactly():

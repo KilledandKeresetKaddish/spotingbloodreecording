@@ -1231,6 +1231,18 @@ def test_sync_page_keeps_a_press_without_a_clear_answer(page, due, db):
     assert entries(db) == []
 
 
+def test_sync_page_hands_in_the_list_before_time_is_up(page, due, db):
+    """50 presses at half a second each do not fit into the desk's 20 seconds: a part of them
+    now, and the rest next time, instead of all of them for nothing."""
+    page.add_init_script("""
+        let clock = 0;
+        performance.now = () => clock;
+        const real = window.fetch;
+        window.fetch = (path, options) => { clock += 500; return real(path, options); };""")
+    log = in_desk(page, *(act(f"k{n}", "later") for n in range(50)))
+    assert log == [["acted", f"k{n}", "ok"] for n in range(21)] + [["sync", 1]]
+
+
 @pytest.mark.parametrize("answer, reason", [
     ({"status": 401}, "login"), ({"status": 302, "headers": {"location": "/login"}}, "login"),
     ({"status": 403}, "denied"), ({"status": 500}, "feed 500"),
