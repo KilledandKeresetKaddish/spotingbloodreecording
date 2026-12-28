@@ -1117,20 +1117,25 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.post("/api/desk/skip")
     def skip_dose(body: SkipIn, tz: ZoneInfo = Depends(caller_zone), conn: sqlite3.Connection = Conn):
-        """「不吃」: this one time is not asked for again, and nothing is recorded."""
+        """「不吃」: this one time is not asked for again, and nothing is recorded. ``at`` says
+        which 「不吃」 it is, for taking back this one and no other."""
         conn.execute("BEGIN IMMEDIATE")
-        slot = waiting_slot(conn, tz, body.item_id, body.reminder)
-        if slot:
-            settle(conn, body.item_id, slot.day, slot.time, None, utc_now())
+        slot, at = waiting_slot(conn, tz, body.item_id, body.reminder), utc_now()
+        if slot is None:
+            bad("这一次已经处理过了", 409)
+        settle(conn, body.item_id, slot.day, slot.time, None, at)
         conn.commit()
-        return {"ok": True}
+        return {"ok": True, "at": utc_text(at)}
 
     @app.delete("/api/desk/skip")
-    def take_back_skip(item_id: str, reminder: str, conn: sqlite3.Connection = Conn):
+    def take_back_skip(item_id: str, reminder: str, at: str, conn: sqlite3.Connection = Conn):
         _, day, hhmm = read_reminder(reminder)
-        conn.execute("DELETE FROM reminder_done WHERE item_id = ? AND date = ? AND time = ? AND status = 'skipped'",
-                     (item_id, day.isoformat(), hhmm))
+        slot = (item_id, day.isoformat(), hhmm)
+        conn.execute("DELETE FROM reminder_done WHERE item_id = ? AND date = ? AND time = ? AND status = 'skipped'"
+                     " AND at = ?", (*slot, at))
         conn.commit()
+        if conn.execute("SELECT 1 FROM reminder_done WHERE item_id = ? AND date = ? AND time = ?", slot).fetchone():
+            bad("这一次在别处又处理过了", 409)
         return {"ok": True}
 
     # -- days, calendar, cycles

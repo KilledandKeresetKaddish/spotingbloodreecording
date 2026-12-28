@@ -1,5 +1,5 @@
 // 小窗「吃药喝水」。小修桌面约定 v1 的小窗页，在普通浏览器里也能打开看。
-// Everything is on the server: this page only shows it and keeps the X-Rid of a click that got no clear answer.
+// Everything is on the server: this page only shows it, and keeps a click that got no clear answer.
 
 const desk = typeof window.__xiuDesk?.close === 'function' ? window.__xiuDesk : null;
 document.documentElement.classList.toggle('solid', !desk);
@@ -16,8 +16,11 @@ let asked = 0;          // loads can overlap: only the newest answer is shown
 let shown = 0;
 let undo = null;        // how to take the last thing back
 let undoTimer = null;
+let done = '';          // what was done last, in words
+let behind = false;     // the numbers do not show that yet
+let trouble = '';       // why the page could not be asked for again
 const busy = new Set(); // rows with a request on its way
-const rids = new Map(); // what was clicked, as the row was then -> its X-Rid, until the server says what became of it
+const unsure = new Map(); // row -> the last click on it, when nobody knows what became of it
 
 // ---------------------------------------------------------------- asking the server
 
@@ -44,20 +47,34 @@ async function call(path, { method = 'GET', body, headers } = {}) {
   throw new Trouble(typeof said?.detail === 'string' ? said.detail : `没记上（${status}）`, { status, clear: true });
 }
 
+// True when the page is up to date afterwards.
 async function load() {
   const mine = ++asked;
   try {
     const fresh = await call('/api/desk/today');
-    if (mine < shown) return;
+    if (mine < shown) return true;
     shown = mine;
     const same = JSON.stringify(fresh) === JSON.stringify(data);
     data = fresh;
     if (!same) paint();  // not while nothing changed: a button must not be replaced under the mouse
-    if ($('say').dataset.from === 'load') say('');
+    behind = false;
+    const from = $('say').dataset.from;
+    if (from === 'load') say('');
+    if (from === 'done') say(done, 'done');
+    for (const [row, click] of unsure) {
+      if (busy.has(row) || click.look === look(row)) continue;
+      unsure.delete(row);  // the row moved on: 「再点一次」 would now be one more
+      if (from === row) say('');
+    }
+    return true;
   } catch (e) {
-    if (mine < shown || undo) return;  // what was just done matters more; it is asked for again every minute
+    if (mine < shown) return true;
     if (!data) $('cups').textContent = $('meds').querySelector('.empty').textContent = '还没载入';
-    say(e.message + (e.again ? '，过一分钟自己再试' : ''), 'load');
+    const from = $('say').dataset.from;
+    trouble = `${behind ? '数字还没刷新。' : ''}${e.message}${e.again ? '，过一分钟自己再试' : ''}`;
+    if (from === 'done' && behind) say(`${done}，${trouble}`, 'done');
+    else if (!from || from === 'load' || (from === 'done' && !undo)) say(trouble, 'load');
+    return false;  // what a click came to, and an undo, stay: they matter more
   }
 }
 
@@ -66,8 +83,9 @@ const ask = (what, ...args) => { try { Promise.resolve(desk?.[what]?.(...args)).
 
 // ---------------------------------------------------------------- doing things
 
+// from: 'load', 'done', or the row that it is about
 function say(text, from = '') {
-  $('say').textContent = text;
+  if ($('say').textContent !== text) $('say').textContent = text;
   $('say').classList.toggle('trouble', !!text && from !== 'done');
   $('say').dataset.from = from;
 }
@@ -75,24 +93,40 @@ function say(text, from = '') {
 function offerUndo(how) {
   undo = how;
   clearTimeout(undoTimer);
-  if (how) undoTimer = setTimeout(() => { offerUndo(null); if ($('say').dataset.from === 'done') say(''); }, 8000);
+  if (how) undoTimer = setTimeout(() => {
+    offerUndo(null);
+    if ($('say').dataset.from === 'done') say(behind ? trouble : '', behind ? 'load' : '');
+  }, 8000);
   $('undo').hidden = !how;
   $('more').hidden = !!how;
 }
 
+// What a row shows, and so what a click on it means.
+function look(row) {
+  const med = data.meds.find((m) => m.id === row);
+  return row === 'water' ? `${data.date} ${data.water?.count}` : `${data.date} ${med?.pending[0]?.id} ${med?.count}`;
+}
+
 // One click on a row: disabled until there is an answer, then the page is asked for again.
-async function act(row, work, done, back) {
+// ``click``: what it takes to send the very same thing once more.
+async function act(row, work, words, back, click = {}) {
   if (busy.has(row)) return;
+  const before = look(row);
   busy.add(row);
   paint();
   try {
     const answer = await work();
+    unsure.delete(row);
     offerUndo(back ? back(answer) : null);
+    done = words;
+    behind = true;
     say(done, 'done');
     ask('refresh');
-    await load();
+    if (!await load()) setTimeout(load, 5000);  // only looks again: what was done is never sent twice
   } catch (e) {
-    say(e.message + (e.again ? '，再点一次' : ''), 'act');
+    if (e.clear) unsure.delete(row);
+    else unsure.set(row, { ...click, look: before });
+    say(e.message + (e.again ? '，再点一次' : ''), row);
     if (e.clear) await load();  // what is on the screen is no longer true
   } finally {
     busy.delete(row);
@@ -100,31 +134,25 @@ async function act(row, work, done, back) {
   }
 }
 
-// ``as`` is how the row looks: the same click again gets the same X-Rid, so an answer that got
-// lost does not make two records. Once the page shows it was recorded, a click means one more.
-function record(row, as, itemId, reminder, done) {
-  const key = `${row} ${as}`;
-  const rid = rids.get(key) || crypto.randomUUID();
-  rids.set(key, rid);
+// Nobody knows what became of the last click on this row, and the row still looks the same: then
+// this one is that one again, word for word and with its X-Rid, so an answer that got lost does
+// not make two records. After midnight it is a new one: a record of today.
+function record(row, itemId, reminder, words) {
   const now = new Date();
-  const body = { date: day(now), item_id: itemId, time: `${pad(now.getHours())}:${pad(now.getMinutes())}`, reminder };
-  act(row, async () => {
-    try {
-      const entry = await call('/api/entries', { method: 'POST', body, headers: { 'X-Rid': rid } });
-      rids.delete(key);
-      return entry;
-    } catch (e) {
-      if (e.clear) rids.delete(key);
-      throw e;
-    }
-  }, done, (entry) => () => call(`/api/entries/${entry.id}`, { method: 'DELETE' })
-    .catch((e) => { if (e.status !== 404) throw e; }));  // gone already: that is what was asked for
+  const last = unsure.get(row);
+  const click = last?.body?.date === day(now) ? last : {
+    rid: crypto.randomUUID(),
+    body: { date: day(now), item_id: itemId, time: `${pad(now.getHours())}:${pad(now.getMinutes())}`, reminder },
+  };
+  act(row, () => call('/api/entries', { method: 'POST', body: click.body, headers: { 'X-Rid': click.rid } }), words,
+    (entry) => () => call(`/api/entries/${entry.id}`, { method: 'DELETE' })
+      .catch((e) => { if (e.status !== 404) throw e; }), click);  // gone already: that is what was asked for
 }
 
 function skip(med, slot) {
   const body = { item_id: med.id, reminder: slot.id };
   act(med.id, () => call('/api/desk/skip', { method: 'POST', body }), `${when(slot)} 这次不吃`,
-    () => () => call(`/api/desk/skip?${new URLSearchParams(body)}`, { method: 'DELETE' }));  // a proxy may drop its body
+    ({ at }) => () => call(`/api/desk/skip?${new URLSearchParams({ ...body, at })}`, { method: 'DELETE' }));  // a proxy may drop its body
 }
 
 function takeBack() {
@@ -163,7 +191,7 @@ function medRow(med) {
       h('span', { className: 'name', textContent: med.name, title: med.name }),
       h('span', { className: 'when', textContent: text })),
     slot && button('不吃', 'not', () => skip(med, slot)),
-    button(label, 'do', () => record(med.id, `${slot?.id || ''} ${med.count}`, med.id, slot?.id, `已记 · ${med.name}`)));
+    button(label, 'do', () => record(med.id, med.id, slot?.id, `已记 · ${med.name}`)));
 }
 
 function paint() {
@@ -190,7 +218,7 @@ function paint() {
 
 // ---------------------------------------------------------------- start
 
-$('drink').onclick = () => record('water', String(data.water.count), data.water.id, undefined, '已记 · 喝水 +1');
+$('drink').onclick = () => record('water', data.water.id, undefined, '已记 · 喝水 +1');
 $('undo').onclick = takeBack;
 $('more').onclick = (e) => {
   if (typeof desk?.full !== 'function') return;  // a plain link then
@@ -198,6 +226,6 @@ $('more').onclick = (e) => {
   ask('full', '/#/day');
 };
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') ask('close'); });
-window.addEventListener('focus', load);
+window.addEventListener('focus', () => load());
 setInterval(() => { if (!document.hidden) load(); }, 60000);  // a time can come, or the phone record one, while it is open
 load();

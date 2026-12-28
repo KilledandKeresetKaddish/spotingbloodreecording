@@ -29,10 +29,17 @@ def pending(client, item_id):
     return [p["id"] for p in med(client, item_id)["pending"]]
 
 
-def skip(client, item_id, reminder, method="POST"):
+def skip(client, item_id, reminder, status=200):
+    """「不吃」. Returns what takes this very one back."""
     which = {"item_id": item_id, "reminder": reminder}
-    r = client.request(method, "/api/desk/skip", **{"json" if method == "POST" else "params": which}, headers=SHANGHAI)
-    assert r.status_code == 200 and r.json() == {"ok": True}, r.text
+    r = client.post("/api/desk/skip", json=which, headers=SHANGHAI)
+    assert r.status_code == status, r.text
+    return {**which, "at": r.json().get("at")}
+
+
+def take_back(client, skipped, status=200):
+    r = client.delete("/api/desk/skip", params=skipped, headers=SHANGHAI)
+    assert r.status_code == status, r.text
 
 
 def take(client, item_id, reminder, day, hhmm, **headers):
@@ -187,19 +194,35 @@ def test_skip_one_time(client, clock, db):  # B15
     clock.now = at("2030-03-01 08:00")
     a = add_med(client, "药物A", "09:00", "22:00")
     clock.now = at("2030-03-01 10:00")
-    skip(client, a, "med.20300301.0900")
+    skipped = skip(client, a, "med.20300301.0900")
     assert pending(client, a) == [] and list(bodies(client))[0] == "med.20300301.2200"
     assert entries(db) == [] and get_feed(client)["badge"] is None
-    skip(client, a, "med.20300301.0900")  # twice is once
+    skip(client, a, "med.20300301.0900", status=409)  # twice is once
     assert len(rows(db, "SELECT * FROM reminder_done")) == 1
-    skip(client, a, "med.20300301.0900", "DELETE")
-    assert pending(client, a) == ["med.20300301.0900"]
+    for _ in range(2):  # the answer to the first can get lost
+        take_back(client, skipped)
+        assert pending(client, a) == ["med.20300301.0900"]
     # one that was taken is not turned into a 「不吃」, and taking a 「不吃」 back does not touch it
     take(client, a, "med.20300301.0900", "2030-03-01", "10:01")
     before = dump(db)
-    skip(client, a, "med.20300301.0900")
-    skip(client, a, "med.20300301.0900", "DELETE")
+    skip(client, a, "med.20300301.0900", status=409)
+    take_back(client, skipped, status=409)
     assert dump(db) == before
+
+
+def test_only_the_own_skip_is_taken_back(client, clock):
+    """Skipped here, taken back on the other computer and skipped there again: that one stays."""
+    clock.now = at("2030-03-01 08:00")
+    a = add_med(client, "药物A", "09:00")
+    clock.now = at("2030-03-01 10:00")
+    here = skip(client, a, "med.20300301.0900")
+    take_back(client, here)
+    clock.now += timedelta(seconds=3)
+    there = skip(client, a, "med.20300301.0900")
+    take_back(client, here, status=409)
+    assert pending(client, a) == []
+    take_back(client, there)
+    assert pending(client, a) == ["med.20300301.0900"]
 
 
 def test_skip_does_not_move_a_record_to_another_time(client, clock, db):
@@ -208,7 +231,7 @@ def test_skip_does_not_move_a_record_to_another_time(client, clock, db):
     a = add_med(client, "药物A", "08:00", "22:00")
     clock.now = at("2030-03-01 10:00")
     record(client, a, "2030-03-01", "08:05")
-    skip(client, a, "med.20300301.0800")
+    skip(client, a, "med.20300301.0800", status=409)
     assert rows(db, "SELECT * FROM reminder_done") == [] and "med.20300301.2200" in bodies(client)
 
 
@@ -217,11 +240,11 @@ def test_skip_every_few_days(client, clock):  # B15
     a = add_med(client, "药物A")
     set_times(client, a, "09:00", "22:00", every=2)
     clock.now = at("2030-03-01 10:00")
-    skip(client, a, "med.20300301.0900")
+    skipped = skip(client, a, "med.20300301.0900")
     # counted like the day it was taken: what is left of that day still rings, then two days later
     assert med(client, a)["next"] == "2030-03-03"
     assert [i for i in bodies(client)][:3] == ["med.20300301.2200", "med.20300303.0900", "med.20300303.2200"]
-    skip(client, a, "med.20300301.0900", "DELETE")
+    take_back(client, skipped)
     assert med(client, a)["next"] == "2030-03-01"
     # not taken yesterday, and today's 「不吃」 is about yesterday: not asked again tonight
     clock.now = at("2030-03-02 08:00")
@@ -413,6 +436,118 @@ def test_a_lost_answer_that_the_page_found_out_about(window, db):
     window.get_by_role("button", name="喝水 +1").click()
     window.get_by_text("今天 2 杯").wait_for()
     assert len(entries(db)) == 2
+
+
+def lose_the_answer(window, button):
+    """One click that reaches the server while its answer does not come back."""
+    window.route("**/api/entries", lambda route: (route.fetch(), route.abort()), times=1)
+    button.click()
+    window.get_by_text("没连上，再点一次").wait_for()
+
+
+def look_again(window):
+    window.evaluate("window.dispatchEvent(new Event('focus'))")
+
+
+def test_once_more_is_the_same_word_for_word(window, clock, db):
+    sent = []
+    window.on("request", lambda r: r.method == "POST" and sent.append((r.headers["x-rid"], r.post_data)))
+    window.clock.install()
+    drink = window.get_by_role("button", name="喝水 +1")
+    lose_the_answer(window, drink)
+    window.clock.fast_forward(90_000)  # by now the clock shows another minute
+    drink.click()
+    window.get_by_text("已记 · 喝水 +1").wait_for()
+    assert len(sent) == 2 and sent[0] == sent[1] and len(entries(db)) == 1
+
+
+@pytest.mark.parametrize("offline", [True, False])
+def test_a_lost_answer_and_the_next_day(window, clock, now, db, offline):
+    """Yesterday's click was recorded and its answer got lost. Today's click is a cup of today,
+    whether or not the page was refreshed in between, and its undo leaves yesterday's alone."""
+    window.clock.install()
+    drink = window.get_by_role("button", name="喝水 +1")
+    lose_the_answer(window, drink)
+    yesterday = entries(db)
+    assert len(yesterday) == 1
+    clock.now += timedelta(days=1)
+    if not offline:
+        look_again(window)
+        window.get_by_text("今天还没喝").wait_for()
+    window.clock.set_system_time(clock.now)
+    drink.click()
+    window.get_by_text("今天 1 杯").wait_for()
+    assert [e[1] for e in entries(db)] == [f"{now:%Y-%m-%d}", f"{now + timedelta(days=1):%Y-%m-%d}"]
+    window.get_by_role("button", name="撤销").click()
+    window.get_by_text("今天还没喝").wait_for()
+    assert entries(db) == yesterday
+
+
+def test_a_lost_answer_and_the_same_number_again(window, client, db):
+    """Seen on the page and then deleted elsewhere: the row looks as it did, the click is a new one."""
+    drink = window.get_by_role("button", name="喝水 +1")
+    lose_the_answer(window, drink)
+    look_again(window)
+    window.get_by_text("今天 1 杯").wait_for()
+    assert window.locator("#say").text_content() == ""  # 「再点一次」 would be one more now
+    client.delete(f"/api/entries/{rows(db, 'SELECT id FROM entries')[0][0]}")
+    look_again(window)
+    window.get_by_text("今天还没喝").wait_for()
+    drink.click()
+    window.get_by_text("今天 1 杯").wait_for()
+    assert len(entries(db)) == 1
+
+
+def test_a_lost_skip(window, client):
+    window.route("**/api/desk/skip", lambda route: (route.fetch(), route.abort()), times=1)
+    row(window).get_by_role("button", name="不吃").click()
+    window.get_by_text("没连上，再点一次").wait_for()
+    look_again(window)
+    row(window).get_by_text("今天还没记").wait_for()
+    assert window.locator("#say").text_content() == "" and pending(client, window.med) == []
+
+
+def test_skipped_on_the_other_computer(window, client):
+    """This window still shows it. Nothing is done here, so there is nothing to take back here."""
+    slot, = pending(client, window.med)
+    skip(client, window.med, slot)
+    row(window).get_by_role("button", name="不吃").click()
+    window.get_by_text("这一次已经处理过了").wait_for()
+    row(window).get_by_text("今天还没记").wait_for()
+    assert window.locator("#undo").is_hidden() and pending(client, window.med) == []
+
+
+@pytest.mark.parametrize("undone", [False, True])
+def test_done_but_the_page_does_not_refresh(window, client, db, undone):
+    """The numbers are old then, and the page says so until they are not. It looks again by
+    itself and never sends the click a second time."""
+    posts = []
+    window.on("request", lambda r: r.method != "GET" and posts.append(r.method))
+    window.clock.install()
+    said = "已记 · 喝水 +1"
+    if undone:
+        window.get_by_role("button", name="喝水 +1").click()
+        window.get_by_text("今天 1 杯").wait_for()
+        said = "撤销了"
+    window.route("**/api/desk/today", lambda route: route.abort())
+    window.get_by_role("button", name="撤销" if undone else "喝水 +1").click()
+    window.get_by_text(f"{said}，数字还没刷新。没连上").wait_for()
+    assert len(entries(db)) == (0 if undone else 1)
+    assert window.locator("#undo").is_visible() == (not undone)
+    if not undone:  # the undo is gone after 8 seconds, the old number is not
+        window.clock.fast_forward(9000)
+        window.locator("#undo").wait_for(state="hidden")
+        assert window.locator("#say").text_content().startswith("数字还没刷新。没连上")
+        window.unroute_all()
+        look_again(window)
+        window.get_by_text("今天 1 杯").wait_for()
+        assert window.locator("#say").text_content() == ""
+    else:
+        window.unroute_all()
+        window.clock.fast_forward(5000)
+        window.get_by_text("今天还没喝").wait_for()
+        assert window.locator("#say").text_content() == said
+    assert posts == ["POST", "DELETE"][:2 if undone else 1]
 
 
 @pytest.mark.parametrize("answer, text", [
