@@ -9,6 +9,8 @@ The rules are in SPEC.md, section 「小修桌面」. Words used here:
   waits is worked out from the records each time. Only a pressed popup button is
   remembered, because it answers exactly the slot on the popup.
 - A group is every slot at the same date and time. One group is one popup.
+- A rev says when a popup was synced and what its button will record. The desk hands it
+  back with the press.
 - A ring is one water reminder: so many hours after the last cup, inside a daily window.
 
 The server does not know which time zone the user is in. Every call gets it from
@@ -18,14 +20,17 @@ the computer that asks, and nothing here keeps it.
 from __future__ import annotations
 
 import re
+from base64 import urlsafe_b64decode, urlsafe_b64encode
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
+from hashlib import sha256
 from itertools import combinations
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 DAY = timedelta(days=1)
+LONG_AGO = datetime.fromtimestamp(0, timezone.utc)
 
 MAX_TIMES = 6                       # reminder times on one medication
 MAX_EVERY = 99                      # days from one dose to the next
@@ -35,17 +40,16 @@ WATER_HORIZON = DAY                 # water changes with every cup, so less is e
 KEEP = DAY                          # how long an unhandled slot stays after its time
 MAX_REMINDERS = 200                 # the most the desk takes in one feed
 MAX_BODY = 120                      # characters the desk shows under a popup's title
+MAX_REV = 64                        # characters it keeps of a rev
 NEXT_SYNC = 300                     # seconds
 
 MED_LATE = 240                      # minutes a popup may come late, after the computer was off
-MED_ACTIONS = [{"id": "taken", "label": "都吃了"}]
+WINDOW = {"id": "today", "name": "吃药喝水", "path": "/desk/today.html", "width": 320, "height": 440}
+MED_ACTIONS = [{"id": "taken", "label": "都吃了"}, {"id": "pick", "label": "挑着记", "open": WINDOW["id"]}]
 WATER_ACTIONS = [{"id": "drink", "label": "喝了 +1"}, {"id": "skip", "label": "跳过"}]
-# Buttons the server takes. "pick" opens the small window, which comes in the next
-# step; until then no popup has it, and WINDOWS stays empty.
-ACCEPTS = {"med": ("taken", "pick", "ok"), "water": ("drink", "skip", "ok")}
-WINDOWS: list[dict] = []
+ACCEPTS = {"med": ("taken", "pick", "ok"), "water": ("drink", "skip", "ok")}  # buttons the server takes
 
-REMINDER_RE = re.compile(r"(med|water)\.(20[0-9]{2})([0-9]{2})([0-9]{2})\.([0-9]{2})([0-9]{2})")
+REMINDER_RE = re.compile(r"(med|water)\.(20[0-9]{2})([0-9]{2})([0-9]{2})\.([0-9]{2})([0-9]{2})(?:\.([0-9]{1,3}))?")
 
 
 # ---------------------------------------------------------------- time
@@ -76,6 +80,7 @@ class Dose:
     id: int
     day: date
     time: str | None
+    written: datetime = LONG_AGO    # when it was written down (UTC)
 
     @property
     def at(self) -> datetime:       # on the clock; without a time, the start of its day
@@ -88,24 +93,28 @@ class Med:
     name: str
     times: dict[str, datetime]      # HH:MM -> when it was added (UTC)
     doses: tuple[Dose, ...] = ()
-    # slots answered on a popup, and the record that wrote (None: skipped)
+    # slots answered on a popup or in the small window, and the record that wrote (None: 不吃)
     answered: dict[tuple[date, str], int | None] = field(default_factory=dict)
     every: int = 1                  # days from one dose to the next
     # only for every > 1: the first day to ask, as it was set, and the newest record
     # there was then. Only later records move the day on.
     start: date | None = None
     after: int = 0
+    amount: float = 1               # what one tap records
+    hidden: bool = False            # it, or its category
 
     @property
     def counted(self) -> list[Dose]:
         """The records that decide which slots still wait.
 
-        A popup's button answers its own slot. For a daily medication its record then does
-        nothing else: pressed the next morning, it must not use up that day's reminder too.
-        Taken every few days, what counts is the day it was really taken.
+        A popup's button, or a row of the small window, answers its own slot. For a daily
+        medication the record then does nothing else: pressed the next morning, it must not
+        use up that day's reminder too.
+        Taken every few days, what counts is the day it was really taken. Records from before
+        the next day was set neither move that day nor settle it, only the days before it.
         """
         if self.every > 1:
-            return [d for d in self.doses if d.id > self.after]
+            return [d for d in self.doses if d.id > self.after or dose_day(d, self.times) < self.start]
         pressed = set(self.answered.values())
         return [d for d in self.doses if d.id not in pressed]
 
@@ -150,9 +159,13 @@ def still_open(times: list[str], day: date, doses: list[Dose]) -> list[str]:
 
 def next_due(med: Med, tz: ZoneInfo, until: datetime = datetime.max) -> tuple[date | None, date]:
     """For a medication taken every few days: the last day it was taken, and the first day to
-    ask again. Records after ``until``, a time on the clock, are left out."""
-    last = max((dose_day(d, med.times) for d in med.counted if d.at <= until), default=None)
-    due = max(med.start, last + med.every * DAY) if last else med.start
+    ask again. Records after ``until``, a time on the clock, are left out. A day with a 「不吃」
+    counts like one it was taken on."""
+    taken = [(dose_day(d, med.times), d.id > med.after) for d in med.counted if d.at <= until]
+    taken += [(day, day >= med.start) for (day, _), entry in med.answered.items() if entry is None]
+    last = max((day for day, _ in taken), default=None)
+    moved = max((day for day, later in taken if later), default=None)
+    due = max(med.start, moved + med.every * DAY) if moved else med.start
     # a time added after it had passed does not ring that day: start on a day that rings
     rings_from = []
     for hhmm, since in med.times.items():
@@ -192,6 +205,12 @@ def open_slots(med: Med, days: Iterable[date], today: date, tz: ZoneInfo,
     return out
 
 
+def waiting(med: Med, now: datetime, tz: ZoneInfo) -> list[Slot]:
+    """The slots that are due and still wait, at most a day old, earliest first."""
+    today = now.astimezone(tz).date()
+    return [s for s in open_slots(med, [today - DAY, today], today, tz) if now - KEEP <= s.at <= now]
+
+
 # ---------------------------------------------------------------- water
 
 @dataclass(frozen=True)
@@ -221,6 +240,7 @@ class Water:
     cups: tuple[Cup, ...] = ()
     skips: tuple[datetime, ...] = ()                # when 跳过 was pressed
     answered: frozenset[datetime] = frozenset()     # rings a button was pressed for
+    amount: float = 1                               # of one cup, in ml
 
 
 @dataclass(frozen=True)
@@ -234,7 +254,8 @@ def rings(water: Water, now: datetime, tz: ZoneInfo) -> list[Ring]:
     """The water reminders from now on, and the one that is due now, if any.
 
     The first comes ``every`` after the last cup, then one more each ``every``. One that would
-    fall outside the window comes when it opens again. A day that has its cups is quiet.
+    fall outside the window comes when it opens again. A day that has its cups is quiet, and
+    so is a ring that was answered, even by a computer whose clock is ahead of this one.
     """
     if not water.on:
         return []
@@ -260,13 +281,54 @@ def rings(water: Water, now: datetime, tz: ZoneInfo) -> list[Ring]:
             continue
         while at < close and at <= now + WATER_HORIZON:
             ring = Ring(at, at + water.every if all_day else min(at + water.every, close), drunk[day])
-            if ring.until > now:
+            if ring.until > now and ring.at not in water.answered:
                 out.append(ring)
             at += water.every
     return out
 
 
 # ---------------------------------------------------------------- the feed
+
+def reminder_id(cls: str, day: date, hhmm: str) -> str:
+    """What parse_reminder reads: the local date and time of a group of medications, or those of
+    a water ring in UTC."""
+    return f"{cls}.{day:%Y%m%d}.{hhmm.replace(':', '')}"
+
+
+def next_popup(first: str, popups: dict[str, int]) -> str:
+    """The id for what still waits. The desk never rings again for an id it has an answer for,
+    so when a popup was answered and something still waits, or waits again, that comes as the
+    next one. ``popups``: the id of the first popup -> the number of the last one answered."""
+    answered = popups.get(first, 0)
+    return f"{first}.{answered + 1}" if answered else first
+
+
+def tag(item_id: str) -> bytes:
+    """Three bytes that stand for an item."""
+    return sha256(item_id.encode()).digest()[:3]
+
+
+def make_rev(items: list[Med | Water], now: datetime) -> str | None:
+    """When a popup was synced and what its button will record: a tag and an amount for each
+    item. None when that does not fit: about 9 amounts like "1", 6 like "2.5". Encoded,
+    because amounts are not for the desk to read."""
+    listed = b"\n".join(tag(x.id) + b"%.15g" % x.amount for x in items)
+    text = urlsafe_b64encode(int(now.timestamp()).to_bytes(4, "big") + listed).decode()
+    return text if len(text) <= MAX_REV else None
+
+
+def read_rev(value: Any) -> tuple[datetime, dict[bytes, float]] | None:
+    """A rev back to the moment of the sync and {tag: amount}. None when the popup had no rev;
+    one with too many to name, or not made here, gives no tags that an item has."""
+    if not isinstance(value, str):
+        return None
+    try:
+        raw = urlsafe_b64decode(value)
+        listed = {m[1]: float(m[2]) for m in re.finditer(rb"(?s)(...)([^\n]*)\n?", raw[4:])}
+    except ValueError:
+        return LONG_AGO, {}
+    return datetime.fromtimestamp(int.from_bytes(raw[:4], "big"), timezone.utc), listed
+
 
 def name_list(names: list[str]) -> str:
     text = "、".join(names)
@@ -277,26 +339,32 @@ def name_list(names: list[str]) -> str:
     return text
 
 
-def med_reminder(group: list[Slot]) -> dict:
+def med_reminder(group: list[Slot], now: datetime, popups: dict[str, int]) -> dict:
     s = group[0]
+    rev = make_rev([s.med for s in group], now)
     return {
-        "id": f"med.{s.day:%Y%m%d}.{s.time.replace(':', '')}",
+        "id": next_popup(reminder_id("med", s.day, s.time), popups),
+        "rev": rev or make_rev([], now),
         "at": s.at.isoformat(),
         "title": "该吃药了",
         "body": name_list([s.med.name + ("（上次没记）" if s.again else "") for s in group]),
-        "actions": MED_ACTIONS,
+        # one click for all of them only if it can say what it confirmed; otherwise just 「挑着记」
+        "actions": MED_ACTIONS if rev else MED_ACTIONS[1:],
+        "open": WINDOW["id"],
         "late": MED_LATE,
     }
 
 
-def water_reminder(ring: Ring, water: Water, tz: ZoneInfo) -> dict:
+def water_reminder(ring: Ring, water: Water, tz: ZoneInfo, now: datetime, popups: dict[str, int]) -> dict:
     cups = f"{ring.cups} / {water.goal}" if water.goal else f"{ring.cups}"
     return {
-        "id": f"water.{ring.at:%Y%m%d.%H%M}",
+        "id": next_popup(reminder_id("water", ring.at.date(), f"{ring.at:%H:%M}"), popups),
+        "rev": make_rev([water], now),
         "at": ring.at.astimezone(tz).isoformat(),
         "title": "该喝水了",
         "body": f"今天 {cups} 杯" if ring.cups else "今天还没喝",
         "actions": WATER_ACTIONS,
+        "open": WINDOW["id"],
         "late": (ring.until - ring.at) // timedelta(minutes=1),
     }
 
@@ -310,8 +378,9 @@ def badge(waiting: int, cups: int) -> dict | None:
     return None
 
 
-def feed(meds: Iterable[Med], water: Water | None, now: datetime, tz: ZoneInfo) -> dict:
-    """Everything the desk syncs. ``meds`` and ``water`` are only what is visible; ``now`` is UTC."""
+def feed(meds: Iterable[Med], water: Water | None, now: datetime, tz: ZoneInfo, popups: dict[str, int]) -> dict:
+    """Everything the desk syncs. ``meds`` and ``water`` are only what is visible; ``now`` is UTC;
+    ``popups``: see next_popup."""
     now = now.replace(microsecond=0)
     through = now + HORIZON
     today = now.astimezone(tz).date()
@@ -323,9 +392,9 @@ def feed(meds: Iterable[Med], water: Water | None, now: datetime, tz: ZoneInfo) 
     for s in slots:
         groups.setdefault((s.day, s.time), []).append(s)
     # timestamp(): two datetimes that share a time zone compare by wall clock, not by moment
-    listed = [(g[0].at.timestamp(), 0, med_reminder(g)) for g in groups.values()]
+    listed = [(g[0].at.timestamp(), 0, med_reminder(g, now, popups)) for g in groups.values()]
     if water:
-        listed += [(r.at.timestamp(), 1, water_reminder(r, water, tz)) for r in rings(water, now, tz)]
+        listed += [(r.at.timestamp(), 1, water_reminder(r, water, tz, now, popups)) for r in rings(water, now, tz)]
     listed.sort(key=lambda x: (x[0], x[1], x[2]["id"]))
     if len(listed) > MAX_REMINDERS:
         # the desk takes a missing reminder up to "through" as cancelled: stop short of the first one left out
@@ -337,7 +406,7 @@ def feed(meds: Iterable[Med], water: Water | None, now: datetime, tz: ZoneInfo) 
         "through": through.isoformat(),
         "reminders": [r for _, _, r in listed[:MAX_REMINDERS]],
         "badge": badge(sum(s.at <= now for s in slots), sum(c.day == today for c in water.cups) if water else 0),
-        "windows": WINDOWS,
+        "windows": [WINDOW],
         "next": NEXT_SYNC,
     }
 
@@ -348,62 +417,102 @@ def feed(meds: Iterable[Med], water: Water | None, now: datetime, tz: ZoneInfo) 
 class Press:
     """What a pressed button comes to: the answer, and what to write down."""
     result: str                     # "ok", "stale" or "refused"
-    settled: tuple[tuple[str, date, str], ...] = ()  # (item id, date, HH:MM) as in the reminder's id
+    settled: tuple[tuple[str, date, str, float], ...] = ()  # (item id, date, HH:MM as in the reminder's id, amount)
     status: str | None = None       # "taken" (write a record for each) or "skipped"
-    at: datetime | None = None      # when it was pressed, in the caller's time zone
+    at: datetime | None = None      # when it was pressed, by the clocks where that was
 
 
-def parse_reminder(value: Any) -> tuple[str, date, str] | None:
-    """A reminder id back to (class, date, HH:MM)."""
+def parse_reminder(value: Any) -> tuple[str, date, str, int] | None:
+    """A reminder id back to (class, date, HH:MM, which popup of that group)."""
     m = REMINDER_RE.fullmatch(value) if isinstance(value, str) else None
     if m is None:
         return None
-    cls, *numbers = m.groups()
-    year, month, day, hour, minute = map(int, numbers)
+    cls, *numbers = m.groups(default="1")
+    year, month, day, hour, minute, number = map(int, numbers)
     try:
-        return cls, date(year, month, day), time(hour, minute).isoformat("minutes")
+        return cls, date(year, month, day), time(hour, minute).isoformat("minutes"), number
     except ValueError:
         return None
 
 
 def parse_moment(value: Any, tz: ZoneInfo) -> datetime | None:
-    """An ISO time that names its own time zone, moved to the caller's."""
+    """An ISO time that names its own time zone, by the clocks there. One in UTC does not say
+    where it was: by the caller's clocks."""
     try:
         at = datetime.fromisoformat(value) if isinstance(value, str) else None
-        at = at.astimezone(tz) if at is not None and at.tzinfo is not None else None
+        if at is not None and at.tzinfo and not at.utcoffset():
+            at = at.astimezone(tz)
     except (ValueError, OverflowError):
         return None
-    return at if at is not None and 2000 <= at.year < 2100 else None
+    return at if at is not None and at.tzinfo and 2000 <= at.year < 2100 else None
+
+
+def zone_of(day: date, hhmm: str, due: datetime | None, tz: ZoneInfo) -> tzinfo:
+    """Where the computer was when a medication's popup was synced: its id says what the clocks
+    there showed at the moment it was due. The press can arrive from somewhere else."""
+    ahead = wall(day, hhmm) - due.astimezone(timezone.utc).replace(tzinfo=None) if due else None
+    return timezone(ahead) if ahead is not None and abs(ahead) <= timedelta(hours=14) else tz
+
+
+def as_shown(med: Med, day: date, hhmm: str, synced: datetime, tz: tzinfo) -> Med:
+    """A medication, with what was set when this slot's popup was synced, for the press on it.
+    What an earlier popup's button wrote down since was about that dose and does not answer
+    this one, nor does a 「不吃」 of another day."""
+    answered = {slot: entry for slot, entry in med.answered.items() if entry is not None or slot[0] == day}
+    med = replace(med, times={**med.times, hhmm: LONG_AGO}, answered=answered)
+    pressed = set(answered.values())
+    before = tuple(d for d in med.doses if d.written < synced)
+    since = tuple(d for d in med.doses
+                  if d.written >= synced and (d.id not in pressed or dose_day(d, med.times) >= day))
+    if any(s.time == hhmm for s in open_slots(replace(med, doses=before), [day], day, tz)):
+        return replace(med, doses=before + since)
+    # The popup was there, so what was set then is not known here: a server that was set up from
+    # another file. Due that day all the same, and only what was written since can answer it.
+    return replace(med, doses=since, start=day)
 
 
 def press(act: dict, meds: Iterable[Med], water: Water | None, tz: ZoneInfo) -> Press:
     """What one pressed button means. The order of the checks is the spec's table.
-    ``meds`` and ``water`` are only what is visible."""
+    ``meds`` are all of them, as they were set when the popup was synced; ``water`` is None
+    while it is hidden.
+
+    A press can arrive days later, after changes made elsewhere. The popup's rev says what
+    was confirmed, so exactly that is recorded: nothing more, nothing less, and as much.
+    """
     action = act.get("action")
     if action == "later":  # snoozing is the desk's own business
         return Press("ok")
     target = parse_reminder(act.get("reminder"))
     if target is None:
         return Press("refused")
-    cls, day, hhmm = target
+    cls, day, hhmm, _ = target
     if action not in ACCEPTS[cls]:
         return Press("refused")
     at = parse_moment(act.get("at"), tz)
     if at is None:
         return Press("refused")
-    group = [m for m in meds if hhmm in m.times] if cls == "med" else [water] if water else []
-    if not group:  # the time is gone, or everything that had it is hidden
+    rev = read_rev(act.get("rev"))
+    if rev and not rev[1] and action in ("pick", "ok"):  # one with too many to name, only looked at
+        rev = None
+    there = zone_of(day, hhmm, parse_moment(act.get("due"), tz), tz)
+    group: list = [water] if water else []
+    if cls == "med" and rev:
+        group = [as_shown(m, day, hhmm, rev[0], there) for m in meds]
+    elif cls == "med":  # a popup from before 0.3.1: as things are now
+        group = [m for m in meds if hhmm in m.times and not m.hidden]
+    if rev:
+        group = [replace(x, amount=rev[1][tag(x.id)]) for x in group if tag(x.id) in rev[1]]
+    if not group:  # nothing that was on the popup is there any more
         return Press("stale")
     if action in ("pick", "ok"):  # seen, nothing recorded: the group keeps waiting
         return Press("ok")
-    if cls == "med":
-        # as things stood when it was pressed: it can arrive days later, after other doses
-        settled = [s.med.id for m in group for s in open_slots(m, [day], at.date(), tz, at.replace(tzinfo=None))
-                   if s.time == hhmm]
+    if cls == "med":  # as things stood when it was pressed, not after later doses
+        clock = at.astimezone(there).replace(tzinfo=None)
+        settled = [s.med for m in group for s in open_slots(m, [day], clock.date(), there, clock) if s.time == hhmm]
     else:
         # a cup written down since the popup came has already answered it
         ring = slot_moment(day, hhmm, timezone.utc)
         answered = ring in water.answered or any(c.at and ring <= c.at <= at for c in water.cups)
-        settled = [] if answered else [water.id]
-    return Press("ok", tuple((item_id, day, hhmm) for item_id in settled),
+        settled = [] if answered else group
+    return Press("ok", tuple((x.id, day, hhmm, x.amount) for x in settled),
                  "skipped" if action == "skip" else "taken", at)

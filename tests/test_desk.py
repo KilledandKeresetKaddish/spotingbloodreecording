@@ -1,5 +1,5 @@
 """Reminders for 小修桌面. B1–B30 are the numbers in the spec's checklist; B15, B18 and the
-/api/desk/today half of B6 come with the small window. All names and dates are made up."""
+/api/desk/today half of B6 are in test_window.py. All names and dates are made up."""
 
 import json
 import socket
@@ -135,24 +135,24 @@ def test_feed_format(client, clock):  # B1
     assert (data["spec"], data["name"], data["next"]) == (1, "healthy", 300)
     assert data["through"] == "2030-03-08T05:20:00+00:00"
     assert data["badge"] == {"count": 2, "text": "2 样还没记"}
-    # only the reminders are here so far: no small window, so nothing opens one
-    assert data["windows"] == []
-    taken = [{"id": "taken", "label": "都吃了"}]
+    assert data["windows"] == [{"id": "today", "name": "吃药喝水", "path": "/desk/today.html", "width": 320, "height": 440}]
+    more = {"actions": [{"id": "taken", "label": "都吃了"}, {"id": "pick", "label": "挑着记", "open": "today"}],
+            "open": "today", "late": 240}
+    assert all(1 <= len(r.pop("rev")) <= 64 for r in data["reminders"])  # what is in it: see "a press that arrives late"
     assert data["reminders"][:3] == [
-        {"id": "med.20300301.1300", "at": "2030-03-01T13:00:00+08:00", "title": "该吃药了", "body": "药物A、药物B",
-         "actions": taken, "late": 240},
-        {"id": "med.20300301.2200", "at": "2030-03-01T22:00:00+08:00", "title": "该吃药了", "body": "药物C",
-         "actions": taken, "late": 240},
-        {"id": "med.20300302.1300", "at": "2030-03-02T13:00:00+08:00", "title": "该吃药了", "body": "药物A、药物B",
-         "actions": taken, "late": 240},
+        {"id": "med.20300301.1300", "at": "2030-03-01T13:00:00+08:00", "title": "该吃药了", "body": "药物A、药物B", **more},
+        {"id": "med.20300301.2200", "at": "2030-03-01T22:00:00+08:00", "title": "该吃药了", "body": "药物C", **more},
+        {"id": "med.20300302.1300", "at": "2030-03-02T13:00:00+08:00", "title": "该吃药了", "body": "药物A、药物B", **more},
     ]
     assert data["reminders"][-1]["id"] == "med.20300308.1300"  # as far as "through"
 
     clock.now = at("2030-03-01 13:20")
     remind_water(client, goal=8)
-    assert waters(client)[0] == {
+    ring = waters(client)[0]
+    assert 1 <= len(ring.pop("rev")) <= 64
+    assert ring == {
         "id": "water.20300301.0720", "at": "2030-03-01T15:20:00+08:00", "title": "该喝水了", "body": "今天 2 / 8 杯",
-        "actions": [{"id": "drink", "label": "喝了 +1"}, {"id": "skip", "label": "跳过"}], "late": 120}
+        "actions": [{"id": "drink", "label": "喝了 +1"}, {"id": "skip", "label": "跳过"}], "open": "today", "late": 120}
 
 
 def test_medication_comes_first_at_the_same_moment(client, clock):
@@ -343,7 +343,8 @@ def test_snooze(client, due, db):  # row 4
 @pytest.mark.parametrize("reminder", [
     "", "med", "med.20300301", "med.20300301.1300 ", "med.20300301.1300\n", "MED.20300301.1300", "tea.20300301.1300",
     "med.2030030１.1300", "med.20300230.1300", "med.20301301.1300", "med.00010101.1300", "med.99991231.1300",
-    "med.20300301.2400", "med.20300301.1360", "water.00010101.0000", None, 5, ["med.20300301.1300"]])
+    "med.20300301.2400", "med.20300301.1360", "water.00010101.0000", None, 5, ["med.20300301.1300"],
+    "med.20300301.1300.", "med.20300301.1300.x", "med.20300301.1300.1000", "med.20300301.1300.2.2"])
 def test_act_on_something_that_is_not_a_reminder(client, due, db, reminder):  # row 5
     check_only_the_key(client, db, "refused", "taken", reminder)
 
@@ -817,7 +818,7 @@ def test_deleting_the_record_brings_the_reminder_back(client, clock):  # B11
     press(client, "taken", "med.20300301.1300", pressed="2030-03-01T13:19:00+08:00")
     assert "med.20300301.1300" not in bodies(client)
     client.delete(f"/api/entries/{client.get('/api/days/2030-03-01').json()['entries'][0]['id']}")
-    assert "med.20300301.1300" in bodies(client)
+    assert "med.20300301.1300.2" in bodies(client)  # another id: the desk has an answer for the first one
 
 
 def test_the_same_rid_adds_one_record(client, db):  # B12
@@ -1096,7 +1097,7 @@ def old_database(path, version, monkeypatch, tmp_path, *statements):
 
 
 def test_version_and_upgrade(client, clock, tmp_path, monkeypatch):  # B28
-    assert client.get("/api/health").json() == {"ok": True, "schema": 4, "version": "0.3.0"}
+    assert client.get("/api/health").json() == {"ok": True, "schema": 5, "version": "0.4.0"}
     # a database from before 0.2 keeps everything it has
     path = str(tmp_path / "old.db")
     old_database(path, 2, monkeypatch, tmp_path,
@@ -1104,7 +1105,7 @@ def test_version_and_upgrade(client, clock, tmp_path, monkeypatch):  # B28
     tables = ("entries", "categories", "settings")
     before = {t: rows(path, f"SELECT * FROM {t}") for t in tables}
     with TestClient(create_app(path)) as c:
-        assert c.get("/api/health").json()["schema"] == 4
+        assert c.get("/api/health").json()["schema"] == 5
         record(c, "water", "2030-03-01")
     for t in tables:
         assert set(before[t]) <= set(rows(path, f"SELECT * FROM {t}"))
@@ -1225,6 +1226,18 @@ def test_sync_page_keeps_a_press_without_a_clear_answer(page, due, db):
     page.route("**/api/desk/act", lambda route: route.fulfill(status=500, body="oops"))
     assert in_desk(page, act("k1"), act("k2")) == [["sync", 1]]  # neither is reported, both come again
     assert entries(db) == []
+
+
+def test_sync_page_hands_in_the_list_before_time_is_up(page, due, db):
+    """50 presses at half a second each do not fit into the desk's 20 seconds: a part of them
+    now, and the rest next time, instead of all of them for nothing."""
+    page.add_init_script("""
+        let clock = 0;
+        performance.now = () => clock;
+        const real = window.fetch;
+        window.fetch = (path, options) => { clock += 500; return real(path, options); };""")
+    log = in_desk(page, *(act(f"k{n}", "later") for n in range(50)))
+    assert log == [["acted", f"k{n}", "ok"] for n in range(21)] + [["sync", 1]]
 
 
 @pytest.mark.parametrize("answer, reason", [

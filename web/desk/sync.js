@@ -23,8 +23,11 @@ const call = async (path, options = {}) => {
 const said = r => /^application\/json/i.test(r.headers.get('Content-Type') || '') ? r.json().catch(() => null) : null;
 
 try {
-  // 1. 小修按过的按钮，一条条记到后端。后端亲口说了结果，才回给小修桌面
+  // 1. 小修按过的按钮，一条条记到后端。后端亲口说了结果，才回给小修桌面。
+  //    整个过程限 20 秒，超了这一次就全不算数：按键攒多了、网又慢，送满 10 秒先交单子，剩下的留到下次
+  const enough = performance.now() + 10000;
   for (const act of desk ? await desk.acts() : tryAct()) {
+    if (performance.now() > enough) break;
     const r = await call('/api/desk/act', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(act) });
     const result = (await said(r))?.result;
     if (!desk) show({ 按键: act.action, 状态码: r.status, 回答: result ?? '没有读懂' });

@@ -79,22 +79,24 @@ docker compose exec health python -c "import sqlite3; sqlite3.connect('/data/hea
 
 ## 小修桌面
 
-从 0.2.0 起能接进小修桌面，到点在电脑上弹提醒。都在「设置 → 分类和项目」里设：
+能接进小修桌面：到点在电脑上弹提醒（0.2.0 起），还有一个小窗「吃药喝水」（0.4.0 起），今天每种药点一下「吃了」或「不吃」，喝水点一下 +1，点错了 8 秒内能撤销。
 
-- 点一种药，填提醒的钟点，再选每天、隔天还是每几天。弹窗上写着药名，按「都吃了」就记好了；当天提前记过的不会再弹。
+提醒在「设置 → 分类和项目」里设：
+
+- 点一种药，填提醒的钟点，再选每天、隔天还是每几天。弹窗上写着药名，按「都吃了」就记好了，按「挑着记」打开小窗一样样点；当天提前记过的不会再弹。
 - 点「喝水」，打开「提醒喝水」，填离上一杯满几小时、从几点到几点、一天几杯。
 
 接进去：
 
 - 在小修桌面那边登记：代号 `healthy`，网址是你自己的域名，同步页 `/desk/sync.html`，不往手机发。
-- 不用小修桌面也能看：在浏览器里打开 `/desk/sync.html`，会印出现在的提醒单。地址后面加 `#act=提醒id:按钮id` 能试一个按钮，会真的记下一条，试完记得删。
+- 不用小修桌面也能看：小窗在 `/desk/today.html`；打开 `/desk/sync.html`，会印出现在的提醒单。地址后面加 `#act=提醒id:按钮id` 能试一个按钮，会真的记下一条，试完记得删。
 - 版本号在 `/api/health` 的 `version` 里。
 
 规则见 [SPEC.md](SPEC.md) 的「小修桌面」一节。
 
 ## 数据格式
 
-导出的 JSON 是 `format: "health-log"`、`version: 1`，里面有 `settings`、`categories`、`items`、`entries`。别的 app 的数据先转成这个格式，再从设置页导入（合并，不用勾「从备份还原」）。
+导出的 JSON 是 `format: "health-log"`、`version: 1`，里面有 `settings`、`categories`、`items`、`entries`。别的 app 的数据先转成这个格式，再从设置页导入（合并，不用勾「从备份还原」）。换服务器或者从备份恢复时勾上它，设置、顺序和提醒也一起回来。
 
 Ovumcy：
 
@@ -118,12 +120,12 @@ python tools/flo_to_healthlog.py flo-export.json health-log-import.json --before
 app/
   main.py        API 和网页
   cycles.py      周期、预测、排卵期的规则（纯函数，好测）
-  desk.py        小修桌面的提醒单、按键、认领（纯函数）
+  desk.py        小修桌面的提醒单、按键（纯函数）
   db.py          SQLite 连接和迁移
   seed.py        默认的分类、项目、设置
   migrations/    数据库结构
 web/             网页（原生 JS，不用打包）
-  desk/          小修桌面的同步页
+  desk/          小修桌面的同步页和小窗
 tests/           pytest；装了 playwright 和 Chrome 时，连浏览器里的流程一起测
 ```
 
