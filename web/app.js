@@ -819,26 +819,29 @@ function numberRow(item, date, entries) {
     placeholder: item.role === 'temperature' ? '36.50' : item.role === 'weight' ? '0.0' : '—',
     value: entry ? num(entry.value) : '',
   });
-  // reads the field when its turn comes: after a save that is still on its way, and then for what is typed by then
-  input.addEventListener('change', () => track(`${date} ${item.id}`, async () => {
+  input.addEventListener('change', () => {
+    // what was typed now. A save can wait for the one before it, and by then the field says something else
     const raw = input.value.trim();
-    if (input.validity.badInput) { toast('数字格式不对，用小数点，比如 36.5'); return; }
-    try {
-      const old = entry;
-      if (!raw) {
-        if (!old) return;
-        await deleteEntry(old.id);
-        entry = null;
-        toast(`已清除 · ${item.name}`, () => putBack(old));
-        return;
+    const wrong = input.validity.badInput;
+    track(`${date} ${item.id}`, async () => {
+      if (wrong) { toast('数字格式不对，用小数点，比如 36.5'); return; }
+      try {
+        const old = entry;
+        if (!raw) {
+          if (!old) return;
+          await deleteEntry(old.id);
+          entry = null;
+          toast(`已清除 · ${item.name}`, () => putBack(old));
+          return;
+        }
+        entry = await addEntry({ date, item_id: item.id, value: Number(raw), time: old?.time, text: old?.text });
+        const made = entry;
+        toast(`已记录 · ${item.name} ${raw}${item.unit || ''}`, () => (old ? restoreEntry(old, made) : takeBack(made)));
+      } catch (e) {
+        toast(e.message);
       }
-      entry = await addEntry({ date, item_id: item.id, value: Number(raw), time: old?.time, text: old?.text });
-      const made = entry;
-      toast(`已记录 · ${item.name} ${raw}${item.unit || ''}`, () => (old ? restoreEntry(old, made) : takeBack(made)));
-    } catch (e) {
-      toast(e.message);
-    }
-  }));
+    });
+  });
   return h('div', { class: 'measure' },
     h('label', { for: id }, item.name),
     h('div', { class: 'row-actions', style: 'gap:6px' }, input, item.unit ? h('span', { class: 'unit' }, item.unit) : null));

@@ -889,7 +889,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         version = conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_version").fetchone()[0]
         try:  # what the newest code reads and writes is really there
             for column, table in (("remind_from", "replaced_reminders"), ("edits", "entries"),
-                                  ("op", "reminder_done"), ("settings", "deleted_entries")):
+                                  ("op", "reminder_done"), ("settings", "deleted_entries"), ("id", "origin")):
                 conn.execute(f"SELECT {column} FROM {table} LIMIT 0")
         except sqlite3.OperationalError as exc:
             return {"ok": False, "schema": version, "version": APP_VERSION, "detail": str(exc)}
@@ -1353,6 +1353,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             "format": EXPORT_FORMAT,
             "version": EXPORT_VERSION,
             "exported_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "database": conn.execute("SELECT id FROM origin").fetchone()["id"],  # the ids below are this one's
             "settings": load_settings(conn),
             "categories": [category_dict(r) for r in conn.execute("SELECT * FROM categories ORDER BY sort, rowid")],
             # "next" is worked out, for people and for 0.3.0; the two after it are what it came from
@@ -1404,6 +1405,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
         pins: list[str] = []  # items marked on the strip in the file, in file order
         ids: dict[str, dict[int, int]] = {}  # per item: the file's entry ids, and the ones they have here
         entry_id = 0
+        # An id says which entry it is only in the database that gave it out. Files from before
+        # 0.4.1 do not say where they are from: taken for this one's, as 0.4.0 did.
+        from_here = body.get("database") in (None, conn.execute("SELECT id FROM origin").fetchone()["id"])
         last_dose: dict[str, str] = {}  # by date, as far as the file goes
         # medications: every how many days, the next day, and the newest entry of the file when that was set
         intervals: dict[str, tuple[int, date, float]] = {}
@@ -1509,7 +1513,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 else:
                     # one that was deleted here gets its old place back, before those written after it:
                     # an id that this database has given out, that is free, and that keeps the file's order
-                    own = int(e.get("id") or 0)
+                    own = int(e.get("id") or 0) if from_here else 0
                     place = conn.execute("SELECT :own WHERE :own > :last AND NOT EXISTS (SELECT 1 FROM entries WHERE id = :own)"
                                          " AND :own <= (SELECT seq FROM sqlite_sequence WHERE name = 'entries')",
                                          {"own": own, "last": entry_id}).fetchone()

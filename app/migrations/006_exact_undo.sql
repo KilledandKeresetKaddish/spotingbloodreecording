@@ -15,3 +15,8 @@ ALTER TABLE entries ADD COLUMN edits INTEGER NOT NULL DEFAULT 0;
 
 -- 每一下「不吃」自己的号。撤销认号，不认时间：同一秒里可以有两下
 ALTER TABLE reminder_done ADD COLUMN op TEXT;
+
+-- 这个库自己的记号，写进导出文件。记录的 id 只在发它的那个库里有意义：
+-- 还原时，只有这个库自己导出的文件，才让删掉的记录回到原来的 id 上
+CREATE TABLE origin (id TEXT NOT NULL);
+INSERT INTO origin VALUES (lower(hex(randomblob(8))));

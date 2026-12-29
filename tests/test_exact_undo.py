@@ -282,7 +282,9 @@ def test_two_doses_that_look_the_same_in_another_database(client, clock, db, twi
     a, backup = twice_at_once
     other = restored(tmp_path, backup)
     path = str(tmp_path / "restored.db")
-    assert exported(other) == backup and one_to_one(path)
+    theirs = exported(other)
+    assert len(theirs["database"]) == 16 and theirs["database"] != backup["database"]
+    assert theirs == {**backup, "database": theirs["database"]} and one_to_one(path)
     other.post("/api/entries", json={"date": "2030-03-01", "item_id": a, "time": "13:05"})  # a third, of its own
     other.delete(f"/api/entries/{backup['entries'][0]['id']}")
     assert other.post("/api/import", params={"restore": "true"}, json=backup).json()["entries"] == 0
@@ -348,6 +350,26 @@ def test_an_entry_answers_one_reminder(client, clock, db, twice_at_once):
     before = everything(client, db)
     r = client.post("/api/import", params={"restore": "true"}, json=backup)
     assert (r.json()["entries"], r.json()["unlinked"]) == (0, 1) and everything(client, db) == before
+
+
+@pytest.mark.parametrize("says, own_id", [("this database", True), ("another database", False), ("nothing, like 0.4.0", True)])
+def test_an_id_means_an_entry_only_where_it_was_given_out(client, clock, db, says, own_id):
+    """A cup recorded with an X-Rid and deleted; then a file with another entry under its id."""
+    clock.now = at("2030-03-02 09:00")
+    rid = {"X-Rid": "a-click-0001"}
+    cup = client.post("/api/entries", json={"date": "2030-03-02", "item_id": "water"}, headers=rid).json()
+    backup = exported(client)
+    delete(client, cup["id"])
+    weight = {**backup["entries"][0], "item_id": "weight", "value": 51, "created_at": "2030-02-01T00:00:00Z"}
+    file = {**backup, "entries": [weight], "database": {"this database": backup["database"], "another database": "0123456789abcdef"}.get(says)}
+    if file["database"] is None:
+        del file["database"]
+    assert client.post("/api/import", json=file).json()["entries"] == 1
+    assert (rows(db, "SELECT id FROM entries") == [(cup["id"],)]) == own_id
+    again = client.post("/api/entries", json={"date": "2030-03-02", "item_id": "water"}, headers=rid)
+    if not own_id:  # the cup is still the cup: gone for its click, and its undo brings it back
+        assert again.status_code == 410 and put_back(client, cup["id"])["item_id"] == "water"
+        assert [e[0] for e in entries(db)] == ["water", "weight"]
 
 
 def test_a_reminder_that_has_another_answer_here_keeps_it(client, clock, db, twice_at_once):
@@ -455,6 +477,27 @@ def test_what_was_typed_last_is_what_stays(page, client, db, field, first, secon
     page.reload()
     page.locator(field).wait_for()
     assert page.locator(field).input_value() == second
+
+
+def test_three_numbers_in_a_row_are_three_saves_and_the_undo_is_of_the_last(page, client, clock, db):
+    clock.now = at("2030-03-02 09:00")
+    client.put("/api/settings", json={"onboarded": 1})
+    weigh(client, 50)
+    page.goto("/#/day/2030-03-02")
+    box = page.locator("#n-weight")
+    box.wait_for()
+    waiting, sent = [], []
+    page.on("request", lambda r: r.method == "POST" and sent.append(r.post_data_json["value"]))
+    page.route("**/api/entries", lambda route: waiting.append(route), times=1)
+    for kg in ("51", "52", "53"):
+        box.fill(kg)
+        box.blur()
+        wait_for(page, lambda: waiting)
+    waiting[0].continue_()
+    wait_for(page, lambda: sent == [51, 52, 53] and [e[3] for e in entries(db)] == [53.0])
+    page.get_by_text("已记录 · 体重 53kg").wait_for()
+    page.locator("#toast button").click()
+    wait_for(page, lambda: [e[3] for e in entries(db)] == [52.0])
 
 
 def test_the_page_waits_for_a_note_before_it_is_drawn_again(page, client, db):
@@ -582,10 +625,11 @@ def test_a_database_that_ran_a_branch_before_its_release(clock, tmp_path, monkey
     assert rows(path, "SELECT * FROM replaced_reminders WHERE item_id = 'i_a'") == []  # it does not say from when
 
 
-def test_health_says_when_something_is_missing(client, db):
+@pytest.mark.parametrize("table", ["deleted_entries", "origin"])
+def test_health_says_when_something_is_missing(client, db, table):
     conn = sqlite3.connect(db)
-    conn.execute("DROP TABLE deleted_entries")
+    conn.execute(f"DROP TABLE {table}")
     conn.commit()
     conn.close()
     said = client.get("/api/health").json()
-    assert (said["ok"], said["schema"]) == (False, 6) and "deleted_entries" in said["detail"]
+    assert (said["ok"], said["schema"]) == (False, 6) and table in said["detail"]
