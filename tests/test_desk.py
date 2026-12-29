@@ -1097,7 +1097,7 @@ def old_database(path, version, monkeypatch, tmp_path, *statements):
 
 
 def test_version_and_upgrade(client, clock, tmp_path, monkeypatch):  # B28
-    assert client.get("/api/health").json() == {"ok": True, "schema": 6, "version": "0.4.1"}
+    assert client.get("/api/health").json() == {"ok": True, "schema": 6, "version": "0.4.2"}
     # a database from before 0.2 keeps everything it has
     path = str(tmp_path / "old.db")
     old_database(path, 2, monkeypatch, tmp_path,

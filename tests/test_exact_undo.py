@@ -1,6 +1,7 @@
 """Undo and restore put back exactly what was there, and saves arrive in the order they were
 made. From the review of 0.4.0 (its H7 to H15). All names and dates are made up."""
 
+import re
 import sqlite3
 from datetime import timedelta
 
@@ -21,10 +22,12 @@ def exported(client):
     return {k: v for k, v in data.items() if k != "exported_at"}
 
 
-def everything(client, db):
-    """What is recorded and all that is worked out from it."""
+def everything(client, db, edits=True):
+    """What is recorded and all that is worked out from it. edits=False: across a restore,
+    which gives what it puts in a new count."""
+    columns = "*" if edits else "id, date, item_id, value, choice, text, time, source, created_at"
     return (exported(client), get_feed(client)["reminders"], client.get("/api/desk/today", headers=SHANGHAI).json(),
-            rows(db, "SELECT * FROM entries ORDER BY id"), rows(db, "SELECT * FROM reminder_done ORDER BY date, time"))
+            rows(db, f"SELECT {columns} FROM entries ORDER BY id"), rows(db, "SELECT * FROM reminder_done ORDER BY date, time"))
 
 
 def delete(client, entry_id, status=200, **params):
@@ -169,9 +172,9 @@ def test_an_undo_leaves_what_was_changed_since(client, clock, db):
     assert cup["edits"] == 0
     changed = client.patch(f"/api/entries/{cup['id']}", json={"value": 330}).json()
     assert changed["edits"] == 1
-    assert delete(client, cup["id"], 409, seen=0) == {"detail": "这一条后来改过了，没有撤销"}
+    assert delete(client, cup["id"], 409, seen=0) == {"detail": "这一条后来改过了，没有动它"}
     r = client.patch(f"/api/entries/{cup['id']}", json={"value": 500}, params={"seen": 0})
-    assert (r.status_code, r.json()) == (409, {"detail": "这一条后来改过了，没有撤销"})
+    assert (r.status_code, r.json()) == (409, {"detail": "这一条后来改过了，没有动它"})
     assert [e[3] for e in entries(db)] == [330.0]
     assert client.patch(f"/api/entries/{cup['id']}", json={"value": 500}, params={"seen": 1}).json()["edits"] == 2
     assert delete(client, cup["id"], seen=2)["value"] == 500 and entries(db) == []
@@ -186,7 +189,7 @@ def test_the_windows_undo_leaves_a_dose_that_was_changed(window, client, db):
     dose_id = rows(db, "SELECT id FROM entries")[0][0]
     client.patch(f"/api/entries/{dose_id}", json={"value": 2.5, "text": "半片不够"})
     window.get_by_role("button", name="撤销").click()
-    window.get_by_text("这一条后来改过了，没有撤销").wait_for()
+    window.get_by_text("这一条后来改过了，没有动它").wait_for()
     window.locator("#undo").wait_for(state="hidden")
     assert [(e[3], e[5]) for e in entries(db)] == [(2.5, "半片不够")] and pending(client, window.med) == []
 
@@ -210,7 +213,7 @@ def test_the_full_pages_undo_leaves_a_cup_that_was_changed(page, client, clock, 
     page.locator("#toast button").wait_for()
     client.patch(f"/api/entries/{rows(db, 'SELECT id FROM entries')[0][0]}", json={"value": 330})
     page.locator("#toast button").click()
-    page.get_by_text("这一条后来改过了，没有撤销").wait_for()
+    page.get_by_text("这一条后来改过了，没有动它").wait_for()
     assert [e[3] for e in entries(db)] == [330.0]
 
 
@@ -224,7 +227,7 @@ def test_the_full_pages_undo_leaves_a_weight_that_was_changed_again(page, client
     page.locator("#toast button").wait_for()
     client.patch(f"/api/entries/{first['id']}", json={"value": 60})
     page.locator("#toast button").click()
-    page.get_by_text("这一条后来改过了，没有撤销").wait_for()
+    page.get_by_text("这一条后来改过了，没有动它").wait_for()
     assert [e[3] for e in entries(db)] == [60.0]
 
 
@@ -269,13 +272,13 @@ def twice_at_once(client, clock):
 @pytest.mark.parametrize("gone", [(), (0,), (1,), (0, 1)])
 def test_two_doses_that_look_the_same_go_back_to_their_own_reminders(client, clock, db, twice_at_once, gone):
     a, backup = twice_at_once
-    before = everything(client, db)
+    before = everything(client, db, edits=False)
     for n in gone:
         delete(client, backup["entries"][n]["id"])
     for _ in range(2):  # and putting it back twice is putting it back once
         r = client.post("/api/import", params={"restore": "true"}, json=backup)
         assert r.status_code == 200 and r.json()["unlinked"] == 0, r.text
-        assert one_to_one(db) and everything(client, db) == before
+        assert one_to_one(db) and everything(client, db, edits=False) == before
 
 
 def test_two_doses_that_look_the_same_in_another_database(client, clock, db, twice_at_once, tmp_path):
@@ -301,10 +304,10 @@ def test_cups_keep_the_moment_they_were_written(client, clock, db, gone, hours):
     for hour in hours:
         clock.now = at(f"2030-03-01 {hour}:00")
         record(client, "water", "2030-03-01")
-    before, backup = everything(client, db), exported(client)
+    before, backup = everything(client, db, edits=False), exported(client)
     delete(client, backup["entries"][gone]["id"])
     assert client.post("/api/import", params={"restore": "true"}, json=backup).status_code == 200
-    assert everything(client, db) == before
+    assert everything(client, db, edits=False) == before
 
 
 def test_a_file_whose_ids_run_the_other_way(client, clock, db, twice_at_once):
@@ -471,7 +474,7 @@ def test_what_was_typed_last_is_what_stays(page, client, db, field, first, secon
     route, answer = waiting[0]
     route.fulfill(response=answer) if answer else route.continue_()
     wait_for(page, lambda: len(sent) == 2 and saved() == ([second] if second else []))
-    assert sent == ["POST", "POST" if second else "DELETE"]
+    assert sent == ["POST", "PATCH" if second else "DELETE"]
     if field == "#t-note":
         page.get_by_text("已保存").wait_for()
     page.reload()
@@ -487,8 +490,8 @@ def test_three_numbers_in_a_row_are_three_saves_and_the_undo_is_of_the_last(page
     box = page.locator("#n-weight")
     box.wait_for()
     waiting, sent = [], []
-    page.on("request", lambda r: r.method == "POST" and sent.append(r.post_data_json["value"]))
-    page.route("**/api/entries", lambda route: waiting.append(route), times=1)
+    page.on("request", lambda r: r.method == "PATCH" and sent.append(r.post_data_json["value"]))
+    page.route("**/api/entries/*", lambda route: waiting.append(route), times=1)
     for kg in ("51", "52", "53"):
         box.fill(kg)
         box.blur()
@@ -520,7 +523,7 @@ def test_only_the_newest_save_says_saved(page, client, db):
     note, status = page.locator("#t-note"), page.locator(".block-head .hint[aria-live]")
     note.wait_for()
     waiting = []
-    page.route("**/api/entries", lambda route: waiting.append(route))
+    page.route(re.compile("/api/entries"), lambda route: waiting.append(route))
     for n, text in enumerate(("草稿", "定稿"), 1):
         note.fill(text)
         note.blur()
@@ -571,7 +574,7 @@ def works(path):
     """Starts, twice, and everything that the newest version writes can be written."""
     for _ in range(2):
         with TestClient(create_app(path)) as c:
-            assert c.get("/api/health").json() == {"ok": True, "schema": 6, "version": "0.4.1"}
+            assert c.get("/api/health").json() == {"ok": True, "schema": 6, "version": "0.4.2"}
             a = add_med(c, "药物A")
             set_times(c, a, "13:00")
             set_times(c, a, "13:00", "22:00")

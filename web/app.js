@@ -104,7 +104,7 @@ async function api(path, { method = 'GET', body, query } = {}) {
       const j = await res.json();
       detail = typeof j.detail === 'string' ? j.detail : (j.detail?.[0]?.msg || detail);
     } catch { /* not JSON */ }
-    throw new Error(detail);
+    throw Object.assign(new Error(detail), { status: res.status });
   }
   if (method !== 'GET') tellDesk();
   return res.json();
@@ -133,17 +133,64 @@ function track(what, run) {
   return mine;
 }
 
-const addEntry = (body) => api('api/entries', { method: 'POST', body });
-const patchEntry = (id, body) => api(`api/entries/${id}`, { method: 'PATCH', body });
-const deleteEntry = (id) => api(`api/entries/${id}`, { method: 'DELETE' });
-// The three undos. Each takes back what this page did and nothing that happened to the entry since:
-// a deleted one comes back as it was, with its place and the reminder it answered;
-const putBack = (old) => api(`api/entries/${old.id}/restore`, { method: 'POST' });
-// a new one goes, and a changed one gets its old values, unless it was changed again elsewhere.
-const takeBack = (made) => api(`api/entries/${made.id}`, { method: 'DELETE', query: { seen: made.edits } });
-const restoreEntry = (old, made) => api(`api/entries/${old.id}`, {
-  method: 'PATCH', query: { seen: made.edits }, body: { value: old.value, choice: old.choice, text: old.text, time: old.time },
+// Every write says which entry it is for and how often that had been changed when it was seen
+// here (edits); and where nothing was seen, that the day must still be empty. Written to on
+// another page since: 409, and what is there stays.
+const ONE_A_DAY = new Set(['toggle', 'level', 'number', 'text']);
+const lineOf = (date, itemId) => `${date} ${itemId}`;
+const left = new Map(); // line -> the entry as this page itself left it since it was drawn, null: none
+
+// Sends one write. body: the fields to set; null: delete it. ``entry``: the one on the page, if any
+async function write(date, item, entry, body) {
+  const line = lineOf(date, item.id);
+  const single = ONE_A_DAY.has(item.kind);
+  const old = single && left.has(line) ? left.get(line) : entry; // the second of two quick taps builds on the first
+  const query = old ? { seen: old.edits } : undefined;
+  let made = null;
+  if (body) {
+    made = await api(old ? `api/entries/${old.id}` : 'api/entries', {
+      method: old ? 'PATCH' : 'POST', query, body: old ? body : { date, item_id: item.id, ...body, empty: single },
+    });
+  } else if (old) {
+    made = await api(`api/entries/${old.id}`, { method: 'DELETE', query });
+  }
+  if (single) left.set(line, body ? made : null);
+  return made && { made, old, item, deleted: !body };
+}
+
+// The same in its turn: after the write of that day and item that is still on its way
+const store = (date, item, entry, body) => track(lineOf(date, item.id), () => write(date, item, entry, body));
+
+// Takes back what a write did and nothing that happened to the entry since: a deleted one comes
+// back as it was, with its place and the reminder it answered; a changed one gets its old
+// values; a new one goes.
+const undoWrite = ({ made, old, item, deleted }) => track(lineOf(made.date, item.id), async () => {
+  const back = deleted ? await api(`api/entries/${made.id}/restore`, { method: 'POST' })
+    : old ? await api(`api/entries/${made.id}`, {
+      method: 'PATCH', query: { seen: made.edits }, body: { value: old.value, choice: old.choice, text: old.text, time: old.time },
+    })
+      : (await api(`api/entries/${made.id}`, { method: 'DELETE', query: { seen: made.edits } }), null);
+  if (ONE_A_DAY.has(item.kind)) left.set(lineOf(made.date, item.id), back);
 });
+
+// Another page was there first: the entry was changed (409) or deleted (404)
+const clashed = (e) => e.status === 409 || e.status === 404;
+
+// What is there now, instead of the entry that this page still shows
+async function entryNow(date, item, entry) {
+  const list = (await api(`api/days/${date}`, { query: { today: today() } })).entries.filter((e) => e.item_id === item.id);
+  const single = ONE_A_DAY.has(item.kind);
+  const now = (single ? list[0] : entry && list.find((e) => e.id === entry.id)) || null;
+  if (single) left.set(lineOf(date, item.id), now);
+  return now;
+}
+
+function inWords(item, e) {
+  if (!e) return '别处已经删掉了';
+  const text = e.text && (e.text.length > 20 ? `${e.text.slice(0, 20)}…` : e.text);
+  const parts = [e.time, e.value != null && `${num(e.value)}${item.unit || ''}`, e.choice, text && `「${text}」`].filter(Boolean);
+  return parts.length ? `别处已经记成 ${parts.join(' · ')}` : '别处已经记过了';
+}
 
 // ---------------------------------------------------------------- tap / long-press
 
@@ -197,10 +244,11 @@ function toast(message, undo) {
 async function act(label, run, undo) {
   try {
     const result = await run();
-    toast(label, undo ? () => undo(result) : null);
+    toast(label, undo && result ? () => undo(result) : null);
     await render();
   } catch (e) {
     toast(e.message);
+    if (clashed(e)) await render();  // shows what is there now
   }
 }
 
@@ -212,16 +260,23 @@ function openSheet(title, sub, build) {
     h('div', { class: 'grabber', 'aria-hidden': 'true' }),
     h('div', { class: 'block', style: 'gap:4px' }, h('h2', { id: 'sheet-title' }, title), sub ? h('p', { class: 'sub' }, sub) : null));
   const close = () => { if ($sheet.open) $sheet.close(); };
-  // save(): run, close, toast with undo, rebuild the page; errors stay in the sheet
-  const save = async (label, run, undo) => {
+  // save(): run, close, toast with undo, rebuild the page; errors stay in the sheet, and so does
+  // what is filled in. look(): what is there now, in words, when another page was there first.
+  // It then is what the next press is for: she has read it
+  const save = async (label, run, undo, look) => {
     err.textContent = '';
     try {
       const result = await run();
       close();
-      toast(label, undo ? () => undo(result) : null);
+      toast(label, undo && result ? () => undo(result) : null);
       await render();
     } catch (e) {
       err.textContent = e.message;
+      if (!look || !clashed(e)) return;
+      $sheet.addEventListener('close', () => render(), { once: true });  // the page behind it is old too
+      try {
+        err.textContent = `${await look()}，这里的还没存。再按一次就按这里的来`;
+      } catch { /* not reached: the next press meets the same answer */ }
     }
   };
   $sheet.replaceChildren(body);
@@ -517,9 +572,11 @@ function recordPanel(day, date, standalone) {
 function periodSwitch(date, s, t) {
   const on = s.period;
   const put = (value) => api(`api/days/${date}/period`, { method: 'PUT', body: { on: value }, query: { today: t } });
+  // already so on another page: nothing was done here, so there is nothing to take back
+  const flip = async () => { const r = await put(!on); return r.changed.length ? r : null; };
   const sw = h('button', { type: 'button', class: 'switch', role: 'switch', 'aria-checked': String(on), 'aria-label': '月经期' },
     h('span', { class: 'track' }, h('span', { class: 'knob' })));
-  sw.addEventListener('click', () => act(on ? '月经期 · 关' : '月经期 · 开', () => put(!on), () => put(on)));
+  sw.addEventListener('click', () => act(on ? '月经期 · 关' : '月经期 · 开', flip, () => put(on)));
   const sub = s.period_auto
     ? h('span', { class: 'small' }, '自动补上的一天 · ',
       h('button', { type: 'button', class: 'link-btn', style: 'min-height:0;padding:0;font-size:12px', onclick: () => act('已确认', () => put(true)) }, '确认'))
@@ -567,8 +624,8 @@ function toggleRow(items, date, entries, cat) {
       item.name, entry?.text ? h('small', {}, entry.text) : null);
     return pressable(chip, {
       tap: () => (entry
-        ? act(`已取消 · ${item.name}`, () => deleteEntry(entry.id), () => putBack(entry))
-        : act(`已记录 · ${item.name}`, () => addEntry({ date, item_id: item.id }), takeBack)),
+        ? act(`已取消 · ${item.name}`, () => store(date, item, entry, null), undoWrite)
+        : act(`已记录 · ${item.name}`, () => store(date, item, null, {}), undoWrite)),
       long: () => toggleSheet(item, date, entry),
     });
   }));
@@ -579,10 +636,10 @@ function toggleRow(items, date, entries, cat) {
 function toggleSheet(item, date, entry) {
   openSheet(item.name, `${mdw(date)} · 写下自己的内容`, ({ body, err, save }) => {
     const note = h('textarea', { id: 'sheet-note', class: 'field', rows: 3, maxlength: 4000, placeholder: '比如：去了哪里、多久', value: entry?.text || '' });
+    const look = async () => { entry = await entryNow(date, item, entry); return inWords(item, entry); };
     body.append(group('备注', note, 'sheet-note'), err, sheetButtons({
-      onDelete: entry ? () => save(`已取消 · ${item.name}`, () => deleteEntry(entry.id), () => putBack(entry)) : null,
-      onDone: () => save(`已记录 · ${item.name}`, () => addEntry({ date, item_id: item.id, text: note.value }),
-        (made) => (entry ? restoreEntry(entry, made) : takeBack(made))),
+      onDelete: entry ? () => save(`已取消 · ${item.name}`, () => store(date, item, entry, null), undoWrite, look) : null,
+      onDone: () => save(`已记录 · ${item.name}`, () => store(date, item, entry, { text: note.value }), undoWrite, look),
     }));
   });
 }
@@ -600,9 +657,8 @@ function levelBlock(item, date, entries, s) {
     const chip = h('button', { type: 'button', class: 'chip', 'aria-pressed': String(on) }, `${name} ${level}`);
     return pressable(chip, {
       tap: () => (on
-        ? act(`已取消 · ${item.name}`, () => deleteEntry(entry.id), () => putBack(entry))
-        : act(`已记录 · ${item.name} ${name} ${level}`, () => addEntry({ date, item_id: item.id, value: level, time: entry?.time, text: entry?.text }),
-          (made) => (entry ? restoreEntry(entry, made) : takeBack(made)))),
+        ? act(`已取消 · ${item.name}`, () => store(date, item, entry, null), undoWrite)
+        : act(`已记录 · ${item.name} ${name} ${level}`, () => store(date, item, entry, { value: level }), undoWrite)),
       long: () => levelSheet(item, date, entry, s),
     });
   }));
@@ -625,6 +681,7 @@ function levelSheet(item, date, entry, s) {
     paint();
     const time = h('input', { id: 'sheet-time', class: 'field', type: 'time', value: entry?.time || '' });
     const note = h('textarea', { id: 'sheet-note', class: 'field', rows: 2, maxlength: 4000, placeholder: '比如：颜色、什么时候出现的', value: entry?.text || '' });
+    const look = async () => { entry = await entryNow(date, item, entry); return inWords(item, entry); };
     body.append(
       group('快速选', quick),
       group('自己填（一位小数）', stepper(input, 0.5, 0.1, 9.9), 'sheet-level'),
@@ -632,10 +689,9 @@ function levelSheet(item, date, entry, s) {
       group('备注', note, 'sheet-note'),
       err,
       sheetButtons({
-        onDelete: entry ? () => save(`已删除 · ${item.name}`, () => deleteEntry(entry.id), () => putBack(entry)) : null,
+        onDelete: entry ? () => save(`已删除 · ${item.name}`, () => store(date, item, entry, null), undoWrite, look) : null,
         onDone: () => save(`已记录 · ${item.name} ${input.value}`,
-          () => addEntry({ date, item_id: item.id, value: Number(input.value), time: time.value || null, text: note.value }),
-          (made) => (entry ? restoreEntry(entry, made) : takeBack(made))),
+          () => store(date, item, entry, { value: Number(input.value), time: time.value || null, text: note.value }), undoWrite, look),
       }));
   });
 }
@@ -663,10 +719,10 @@ function resultBlock(item, date, entries) {
     const chip = h('button', { type: 'button', class: 'chip', 'aria-pressed': String(on) }, opt);
     return pressable(chip, {
       tap: () => {
-        if (!on) return act(`已记录 · ${item.name} ${opt}`, () => addEntry({ date, item_id: item.id, choice: opt, time: nowTime() }), takeBack);
+        if (!on) return act(`已记录 · ${item.name} ${opt}`, () => store(date, item, null, { choice: opt, time: nowTime() }), undoWrite);
         const only = matching[0];
         if (matching.length === 1 && only.value == null && !only.text) {
-          return act(`已取消 · ${item.name} ${opt}`, () => deleteEntry(only.id), () => putBack(only));
+          return act(`已取消 · ${item.name} ${opt}`, () => store(date, item, only, null), undoWrite);
         }
         return resultSheet(item, date, matching[matching.length - 1], list);
       },
@@ -729,6 +785,7 @@ function resultSheet(item, date, entry, list, preset) {
       text: note.value,
     });
     const others = (list || []).filter((e) => !entry || e.id !== entry.id);
+    const look = async () => { entry = await entryNow(date, item, entry); return inWords(item, entry); };
     add(body,
       numeric && options.length ? seg : null, valuePane, choicePane,
       group('测试时间', time, 'sheet-time', entry ? null : '默认是现在'),
@@ -738,10 +795,8 @@ function resultSheet(item, date, entry, list, preset) {
       }, resultLine(item, e))))) : null,
       err,
       sheetButtons({
-        onDelete: entry ? () => save(`已删除 · ${item.name}`, () => deleteEntry(entry.id), () => putBack(entry)) : null,
-        onDone: () => save(`已记录 · ${item.name}`,
-          () => (entry ? patchEntry(entry.id, payload()) : addEntry({ date, item_id: item.id, ...payload() })),
-          (made) => (entry ? restoreEntry(entry, made) : takeBack(made))),
+        onDelete: entry ? () => save(`已删除 · ${item.name}`, () => store(date, item, entry, null), undoWrite, look) : null,
+        onDone: () => save(`已记录 · ${item.name}`, () => store(date, item, entry, payload()), undoWrite, look),
       }));
   });
 }
@@ -760,8 +815,8 @@ function medRow(items, date, entries) {
       item.name, doses.length ? h('small', {}, `${num(total)}${item.unit || ''}${doses.length > 1 ? ` · ${doses.length} 次` : ''}`) : null);
     return pressable(chip, {
       tap: () => {
-        if (!doses.length) return act(`已记录 · ${item.name}`, () => addEntry({ date, item_id: item.id, time: takenAt(date) }), takeBack);
-        if (doses.length === 1) return act(`已取消 · ${item.name}`, () => deleteEntry(doses[0].id), () => putBack(doses[0]));
+        if (!doses.length) return act(`已记录 · ${item.name}`, () => store(date, item, null, { time: takenAt(date) }), undoWrite);
+        if (doses.length === 1) return act(`已取消 · ${item.name}`, () => store(date, item, doses[0], null), undoWrite);
         return amountSheet(item, date, null, doses);
       },
       long: () => amountSheet(item, date, null, doses),
@@ -787,6 +842,7 @@ function amountSheet(item, date, entry, list) {
     const time = h('input', { id: 'sheet-time', class: 'field', type: 'time', value: entry ? (entry.time || '') : ((!water && takenAt(date)) || '') });
     const note = h('textarea', { id: 'sheet-note', class: 'field', rows: 2, maxlength: 4000, value: entry?.text || '' });
     const others = (list || []).filter((e) => !entry || e.id !== entry.id);
+    const look = async () => { entry = await entryNow(date, item, entry); return inWords(item, entry); };
     add(body,
       group(`量${unit ? `（${unit}）` : ''}`, h('div', { class: 'block' }, water ? amount : stepper(amount, 0.5, 0.5, 100000), quick), 'sheet-amount'),
       group(water ? '时间（可以不填）' : '时间', time, 'sheet-time'),
@@ -797,12 +853,10 @@ function amountSheet(item, date, entry, list) {
       entry ? h('button', { type: 'button', class: 'link-btn', style: 'align-self:flex-start', onclick: () => amountSheet(item, date, null, list) }, '＋ 再记一次') : null,
       err,
       sheetButtons({
-        onDelete: entry ? () => save(`已删除 · ${item.name}`, () => deleteEntry(entry.id), () => putBack(entry)) : null,
+        onDelete: entry ? () => save(`已删除 · ${item.name}`, () => store(date, item, entry, null), undoWrite, look) : null,
         onDone: () => {
           const payload = { value: Number(amount.value), time: time.value || null, text: water ? entry?.text : note.value };
-          return save(`已记录 · ${item.name} ${num(payload.value)}${unit}`,
-            () => (entry ? patchEntry(entry.id, payload) : addEntry({ date, item_id: item.id, ...payload })),
-            (made) => (entry ? restoreEntry(entry, made) : takeBack(made)));
+          return save(`已记录 · ${item.name} ${num(payload.value)}${unit}`, () => store(date, item, entry, payload), undoWrite, look);
         },
       }));
   });
@@ -810,41 +864,76 @@ function amountSheet(item, date, entry, list) {
 
 // -- measurements
 
+// What was typed into a field and not stored, because another page had written there first.
+// It stays in the field, over a redraw too, and nothing more is sent from that field until she
+// says which of the two it is.
+const unsaved = new Map(); // line -> what was typed
+
+// The words and the two buttons for that. same(e): is that what the field says? drop(): what
+// it says is not to be sent any more
+function clashLine(item, line, field, same, send, drop = () => {}) {
+  const words = h('span', {});
+  const pick = (label, run) => h('button', { type: 'button', class: 'link-btn', onclick: () => { unsaved.delete(line); node.hidden = true; run(); } }, label);
+  const node = h('div', { class: 'clash', role: 'alert', hidden: true }, words,
+    h('span', { class: 'picks' }, pick('用这里的', send), pick('用别处的', () => { drop(); render(); })));
+  const show = (text) => { unsaved.set(line, field.value.trim()); words.textContent = `${text}，这里的还没存`; node.hidden = false; };
+  return {
+    node,
+    // on drawing the page: entry is what it is now
+    draw(entry) {
+      if (unsaved.has(line) && same(entry)) unsaved.delete(line);
+      if (unsaved.has(line)) show(inWords(item, entry));
+    },
+    // after a write that was refused. False: the other page wrote the very same
+    async met(date) {
+      let there = '别处已经改过了';
+      show(there);
+      try {
+        const entry = await entryNow(date, item);
+        if (same(entry)) { unsaved.delete(line); node.hidden = true; return false; }
+        there = inWords(item, entry);
+      } catch { /* not reached: 用这里的 meets the same answer */ }
+      show(there);
+      toast(`${item.name}没有存：${there}`);
+      return true;
+    },
+  };
+}
+
 function numberRow(item, date, entries) {
-  let entry = (entries[item.id] || [])[0];
+  const entry = (entries[item.id] || [])[0] || null;
+  const line = lineOf(date, item.id);
   const id = `n-${item.id}`;
   const step = item.role === 'temperature' ? '0.01' : item.role === 'weight' ? '0.1' : 'any';
   const input = h('input', {
     id, class: 'field num', type: 'number', inputmode: 'decimal', step,
     placeholder: item.role === 'temperature' ? '36.50' : item.role === 'weight' ? '0.0' : '—',
-    value: entry ? num(entry.value) : '',
+    value: unsaved.has(line) ? unsaved.get(line) : entry ? num(entry.value) : '',
   });
-  input.addEventListener('change', () => {
+  const send = () => {
     // what was typed now. A save can wait for the one before it, and by then the field says something else
     const raw = input.value.trim();
     const wrong = input.validity.badInput;
-    track(`${date} ${item.id}`, async () => {
+    track(line, async () => {
       if (wrong) { toast('数字格式不对，用小数点，比如 36.5'); return; }
+      if (unsaved.has(line)) { unsaved.set(line, raw); return; }
       try {
-        const old = entry;
-        if (!raw) {
-          if (!old) return;
-          await deleteEntry(old.id);
-          entry = null;
-          toast(`已清除 · ${item.name}`, () => putBack(old));
-          return;
-        }
-        entry = await addEntry({ date, item_id: item.id, value: Number(raw), time: old?.time, text: old?.text });
-        const made = entry;
-        toast(`已记录 · ${item.name} ${raw}${item.unit || ''}`, () => (old ? restoreEntry(old, made) : takeBack(made)));
+        const done = await write(date, item, entry, raw ? { value: Number(raw) } : null);
+        if (done) toast(raw ? `已记录 · ${item.name} ${raw}${item.unit || ''}` : `已清除 · ${item.name}`, () => undoWrite(done));
       } catch (e) {
-        toast(e.message);
+        if (clashed(e)) await clash.met(date);
+        else toast(e.message);
       }
     });
-  });
+  };
+  const same = (e) => (e ? input.value.trim() !== '' && Number(input.value) === e.value : input.value.trim() === '');
+  const clash = clashLine(item, line, input, same, send);
+  clash.draw(entry);
+  input.addEventListener('change', send);
   return h('div', { class: 'measure' },
     h('label', { for: id }, item.name),
-    h('div', { class: 'row-actions', style: 'gap:6px' }, input, item.unit ? h('span', { class: 'unit' }, item.unit) : null));
+    h('div', { class: 'row-actions', style: 'gap:6px' }, input, item.unit ? h('span', { class: 'unit' }, item.unit) : null),
+    clash.node);
 }
 
 function countRow(item, date, entries) {
@@ -855,7 +944,7 @@ function countRow(item, date, entries) {
   const unit = item.unit || '';
   const button = h('button', { type: 'button', class: 'chip outline' }, water ? '+1 杯' : `+${num(amount)}${unit}`);
   pressable(button, {
-    tap: () => act(`${item.name} +${num(amount)}${unit}`, () => addEntry({ date, item_id: item.id }), takeBack),
+    tap: () => act(`${item.name} +${num(amount)}${unit}`, () => store(date, item, null, {}), undoWrite),
     long: () => amountSheet(item, date, null, list),
   });
   const summary = h('button', {
@@ -868,41 +957,47 @@ function countRow(item, date, entries) {
 // -- free text
 
 function noteBlock(item, date, entries, cat) {
-  let entry = (entries[item.id] || [])[0];
+  const entry = (entries[item.id] || [])[0] || null;
+  const line = lineOf(date, item.id);
   const id = `t-${item.id}`;
   const status = h('span', { class: 'hint', 'aria-live': 'polite' });
-  const area = h('textarea', { id, class: 'note', rows: 4, maxlength: 4000, placeholder: '想写什么都可以', value: entry?.text || '' });
-  let saved = area.value.trim();
+  const area = h('textarea', { id, class: 'note', rows: 4, maxlength: 4000, placeholder: '想写什么都可以', value: unsaved.has(line) ? unsaved.get(line) : entry?.text || '' });
+  const asTyped = (e) => (e?.text || '').replace(/\r\n?/g, '\n').trim();  // as the field gives it back
+  let saved = asTyped(entry);
   let timer = null;
   let last = 0; // the newest save; only that one may say 已保存
   const save = () => {
     clearTimeout(timer);
     const text = area.value.trim();
+    if (unsaved.has(line)) { unsaved.set(line, text); return; }
     if (text === saved) return;
     saved = text;
     const mine = ++last;
-    track(`${date} ${item.id}`, async () => {
+    track(line, async () => {
+      if (unsaved.has(line)) { unsaved.set(line, area.value.trim()); return; }
       try {
-        if (!text) {
-          if (entry) await deleteEntry(entry.id);  // by now the save before this one has said which entry it made
-          entry = null;
-        } else {
-          entry = await addEntry({ date, item_id: item.id, text });
-        }
+        await write(date, item, entry, text ? { text } : null);
         if (mine === last) status.textContent = '已保存';
       } catch (e) {
-        if (mine !== last) return;
-        saved = null;
-        status.textContent = e.message;
+        if (clashed(e) && await clash.met(date)) {
+          saved = null;
+          status.textContent = '没有存';
+        } else if (mine === last) {
+          saved = clashed(e) ? area.value.trim() : null;
+          status.textContent = clashed(e) ? '已保存' : e.message;
+        }
       }
     });
   };
+  const clash = clashLine(item, line, area, (e) => area.value.trim() === asTyped(e), () => { status.textContent = ''; save(); },
+    () => { saved = area.value.trim(); });
+  clash.draw(entry);
   area.addEventListener('input', () => { status.textContent = ''; clearTimeout(timer); timer = setTimeout(save, 800); });
   area.addEventListener('blur', save);
   flushers.add(save);
   return h('div', { class: 'block' },
     h('div', { class: 'block-head' }, item.name !== cat.name ? h('label', { for: id, class: 'name' }, item.name) : h('label', { for: id, class: 'hint' }, '自动保存'), status),
-    area);
+    area, clash.node);
 }
 
 // ---------------------------------------------------------------- cycles page
@@ -1398,6 +1493,7 @@ async function render() {
   }
   if (seq !== renderSeq) return;
   const keep = page === lastPage ? { y: window.scrollY, side: $view.querySelector('.side')?.scrollTop || 0 } : null;
+  left.clear();  // what is drawn now is newer
   $view.replaceChildren(node);
   if (keep) {
     const side = $view.querySelector('.side');

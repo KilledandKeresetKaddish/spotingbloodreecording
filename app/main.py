@@ -32,7 +32,7 @@ from . import cycles, desk
 from .db import connect, migrate
 from .seed import DEFAULT_SETTINGS, seed
 
-APP_VERSION = "0.4.1"
+APP_VERSION = "0.4.2"
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 DAY = timedelta(days=1)
 
@@ -644,10 +644,17 @@ def forget_deleted(conn: sqlite3.Connection) -> None:
 
 
 def untouched(entry: sqlite3.Row, seen: int | None) -> None:
-    """An undo says how often the entry had been changed when it saw it. Changed since, on
-    another page: that change stays."""
+    """A page says how often the entry had been changed when it saw it, for a change, a delete
+    and an undo alike. Changed since, on another page: that change stays."""
     if seen is not None and entry["edits"] != seen:
-        bad("这一条后来改过了，没有撤销", 409)
+        bad("这一条后来改过了，没有动它", 409)
+
+
+def new_edits() -> int:
+    """Where the count of an entry starts that an import puts in. It can get the id back that it
+    had here, and whoever still holds a count from before must not be right by chance: far
+    above any real count, other every time, and still exact in JavaScript."""
+    return 2 ** 40 + secrets.randbits(51)
 
 
 def interval_of(item: sqlite3.Row) -> list:
@@ -794,6 +801,7 @@ class EntryIn(BaseModel):
     text: str | None = Field(default=None, max_length=4000)
     time: str | None = Field(default=None, max_length=5)
     reminder: str | None = None  # the one time that this dose answers, by the reminder's id
+    empty: bool = False  # the page saw no entry on that day: one that is there now was made on another page
 
 
 class EntryPatch(BaseModel):
@@ -1083,7 +1091,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
         """X-Rid is optional: a value the caller makes up per record. Sending the same one
         again (the answer got lost) returns that record instead of adding another.
         With a reminder it is like that popup's button: the dose answers that time and no
-        other, and nothing is recorded when something else already did."""
+        other, and nothing is recorded when something else already did.
+        With ``empty`` an item with one entry a day must not have one yet. Without it, that
+        one is written over."""
         if x_rid is not None and not RID_RE.fullmatch(x_rid):
             bad("X-Rid 需要 8 到 64 个字母、数字、_ 或 -", 422)
         conn.execute("BEGIN IMMEDIATE")  # the same X-Rid twice at once must not add two records
@@ -1092,8 +1102,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
             forget_old_keys(conn)
             seen = seen_key(conn, f"rid:{x_rid}")
             if seen is not None:
-                conn.commit()
                 entry = conn.execute("SELECT * FROM entries WHERE id = ?", (int(seen),)).fetchone()
+                conn.commit()
                 if entry is None:
                     bad("这条记录已经删掉了", 410)
                 return entry_now(entry)
@@ -1110,6 +1120,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
         if item["kind"] in SINGLE_KINDS:
             existing = conn.execute("SELECT id FROM entries WHERE date = ? AND item_id = ? ORDER BY id LIMIT 1",
                                     (d.isoformat(), item["id"])).fetchone()
+        if existing and body.empty:
+            bad("这一天已经在别处记过了，没有动它", 409)
         if existing:
             entry_id = existing["id"]
             conn.execute("UPDATE entries SET value = ?, choice = ?, text = ?, time = ?, source = 'manual',"
@@ -1120,12 +1132,13 @@ def create_app(db_path: str | None = None) -> FastAPI:
             settle(conn, item["id"], slot.day, slot.time, entry_id, utc_now())
         if x_rid is not None:
             conn.execute("INSERT INTO desk_keys (key, result) VALUES (?, ?)", (f"rid:{x_rid}", str(entry_id)))
+        made = entry_now(get_entry(conn, entry_id))  # before the commit: after it, it can be the next writer's
         conn.commit()
-        return entry_now(get_entry(conn, entry_id))
+        return made
 
     @app.patch("/api/entries/{entry_id}")
     def edit_entry(entry_id: int, body: EntryPatch, seen: int | None = None, conn: sqlite3.Connection = Conn):
-        """seen: for an undo, see DELETE."""
+        """seen: see DELETE."""
         conn.execute("BEGIN IMMEDIATE")
         entry = get_entry(conn, entry_id)
         untouched(entry, seen)
@@ -1136,13 +1149,14 @@ def create_app(db_path: str | None = None) -> FastAPI:
                                                 merged["text"], merged["time"])
         conn.execute("UPDATE entries SET value = ?, choice = ?, text = ?, time = ?, source = 'manual',"
                      " edits = edits + 1 WHERE id = ?", (value, choice, text, time, entry_id))
+        made = entry_now(get_entry(conn, entry_id))  # before the commit: after it, it can be the next writer's
         conn.commit()
-        return entry_now(get_entry(conn, entry_id))
+        return made
 
     @app.delete("/api/entries/{entry_id}")
     def delete_entry(entry_id: int, seen: int | None = None, conn: sqlite3.Connection = Conn):
-        """seen: the ``edits`` that the caller got with the entry. An undo sends it, so that
-        it takes back what it made and not what somebody made of it since.
+        """seen: the ``edits`` that the caller got with the entry. The page sends it with every
+        change, delete and undo, so that none of them hits what somebody made of it since.
         The entry can be put back for a while, see restore."""
         conn.execute("BEGIN IMMEDIATE")
         entry = get_entry(conn, entry_id)
@@ -1191,8 +1205,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 conn.execute(f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
                              list(row.values()))
         conn.execute("DELETE FROM deleted_entries WHERE id = ?", (entry_id,))
+        made = entry_now(get_entry(conn, entry_id))  # before the commit: after it, it can be the next writer's
         conn.commit()
-        return entry_now(get_entry(conn, entry_id))
+        return made
 
     # -- 小修桌面: what web/desk/sync.js asks for, and web/desk/today.js after it
 
@@ -1256,7 +1271,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         t = resolve_today(today)
         settings = load_settings(conn)
         timeline = timeline_for(conn, settings, t, max(d, t))
-        entries = [entry_dict(r) for r in conn.execute(
+        entries = [entry_now(r) for r in conn.execute(
             "SELECT * FROM entries WHERE date = ? ORDER BY COALESCE(time, '99:99'), id", (d.isoformat(),))]
         summary = day_payloads(conn, settings, d, d, t, timeline)[0]
         return {"date": d.isoformat(), "entries": entries, "summary": summary}
@@ -1518,10 +1533,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
                                          " AND :own <= (SELECT seq FROM sqlite_sequence WHERE name = 'entries')",
                                          {"own": own, "last": entry_id}).fetchone()
                     entry_id = conn.execute(
-                        "INSERT INTO entries (id, date, item_id, value, choice, text, time, source, created_at)"
-                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "INSERT INTO entries (id, date, item_id, value, choice, text, time, source, created_at, edits)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (place and own, d, item["id"], value, choice, text, time, source,
-                         utc_text(written or utc_now()))).lastrowid
+                         utc_text(written or utc_now()), new_edits())).lastrowid
                     added["entries"] += 1
                 if e.get("id"):
                     ids.setdefault(item["id"], {})[e["id"]] = entry_id
