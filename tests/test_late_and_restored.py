@@ -356,7 +356,7 @@ def test_replaced_settings_do_not_stay_for_ever(client, clock, db):
     ("2030-03-01T09:30:00-05:00", "2030-03-01", "09:30"),   # in Toronto already
     ("2030-03-02T09:30:00+13:00", "2030-03-02", "09:30"),   # a day ahead of where it arrives
     ("2030-03-01T14:30:00Z", "2030-03-01", "09:30"),        # does not say where: where it arrives
-    ("2030-03-01T14:30:00+00:00", "2030-03-01", "09:30")])
+    ("2030-03-01T14:30:00+00:00", "2030-03-01", "14:30")])  # a place where the clocks show UTC
 def test_a_press_keeps_its_own_day_and_hour(client, clock, db, pressed, day, time):
     clock.now = at("2030-03-01 13:00")
     remind_water(client)

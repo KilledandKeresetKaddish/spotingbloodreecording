@@ -34,7 +34,7 @@ def skip(client, item_id, reminder, status=200):
     which = {"item_id": item_id, "reminder": reminder}
     r = client.post("/api/desk/skip", json=which, headers=SHANGHAI)
     assert r.status_code == status, r.text
-    return {**which, "at": r.json().get("at")}
+    return {**which, "op": r.json().get("op")}
 
 
 def take_back(client, skipped, status=200):

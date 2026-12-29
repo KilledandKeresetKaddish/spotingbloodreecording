@@ -22,15 +22,33 @@ def connect(path: str) -> sqlite3.Connection:
 
 
 def migrate(conn: sqlite3.Connection) -> int:
-    """Apply every migration newer than the stored version. Returns the version reached."""
+    """Apply every migration newer than the stored version. Returns the version reached.
+    A migration is there whole, with its number, or not at all: one that stops halfway leaves
+    nothing behind and runs again at the next start."""
     conn.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)")
     current = conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_version").fetchone()[0]
     for sql_file in sorted(MIGRATIONS_DIR.glob("*.sql")):
         version = int(sql_file.name.split("_", 1)[0])
         if version <= current:
             continue
-        conn.executescript(sql_file.read_text(encoding="utf-8"))
-        conn.execute("INSERT INTO schema_version (version) VALUES (?)", (version,))
-        conn.commit()
+        try:
+            conn.executescript(f"BEGIN;\n{sql_file.read_text(encoding='utf-8')}\n"
+                               f"INSERT INTO schema_version (version) VALUES ({version});\nCOMMIT;")
+        except BaseException:
+            conn.rollback()
+            raise
         current = version
+    if current >= 5:
+        mend(conn)
     return current
+
+
+def mend(conn: sqlite3.Connection) -> None:
+    """Two branches were tried out before 0.4.0 with other forms of migration 005. A database
+    that ran one says 5 and has no replaced_reminders, or one without remind_from."""
+    columns = {r["name"] for r in conn.execute("PRAGMA table_info(replaced_reminders)")}
+    if not columns:
+        conn.executescript((MIGRATIONS_DIR / "005_late_presses.sql").read_text(encoding="utf-8"))
+    elif "remind_from" not in columns:
+        conn.executescript("BEGIN; ALTER TABLE replaced_reminders ADD COLUMN remind_from TEXT;"
+                           " DELETE FROM replaced_reminders; COMMIT;")  # what they kept does not say from when
