@@ -21,6 +21,9 @@ let behind = false;     // the numbers do not show that yet
 let trouble = '';       // why the page could not be asked for again
 const busy = new Set(); // rows with a request on its way
 const unsure = new Map(); // row -> the last click on it, when nobody knows what became of it
+const turns = new Map();  // row -> how often what it shows has changed. Back to an old look is still a change
+const turn = (row) => turns.get(row) || 0;
+const rows = () => (data ? ['water', ...data.meds.map((m) => m.id)] : []);
 
 // ---------------------------------------------------------------- asking the server
 
@@ -55,14 +58,16 @@ async function load() {
     if (mine < shown) return true;
     shown = mine;
     const same = JSON.stringify(fresh) === JSON.stringify(data);
+    const was = new Map(rows().map((row) => [row, look(row)]));
     data = fresh;
+    for (const row of rows()) if (was.has(row) && was.get(row) !== look(row)) turns.set(row, turn(row) + 1);
     if (!same) paint();  // not while nothing changed: a button must not be replaced under the mouse
     behind = false;
     const from = $('say').dataset.from;
     if (from === 'load') say('');
     if (from === 'done') say(done, 'done');
     for (const [row, click] of unsure) {
-      if (busy.has(row) || click.look === look(row)) continue;
+      if (busy.has(row) || click.turn === turn(row)) continue;
       unsure.delete(row);  // the row moved on: 「再点一次」 would now be one more
       if (from === row) say('');
     }
@@ -111,7 +116,7 @@ function look(row) {
 // ``click``: what it takes to send the very same thing once more.
 async function act(row, work, words, back, click = {}) {
   if (busy.has(row)) return;
-  const before = look(row);
+  const started = turn(row);
   busy.add(row);
   paint();
   try {
@@ -124,9 +129,13 @@ async function act(row, work, words, back, click = {}) {
     ask('refresh');
     if (!await load()) setTimeout(load, 5000);  // only looks again: what was done is never sent twice
   } catch (e) {
-    if (e.clear) unsure.delete(row);
-    else unsure.set(row, { ...click, look: before });
-    say(e.message + (e.again ? '，再点一次' : ''), row);
+    // The row changed while the click was on its way: perhaps by this click, perhaps not. What
+    // it shows now is what there is, and the next click means what the button says now.
+    const moved = turn(row) !== started;
+    if (e.clear || moved) unsure.delete(row);
+    else unsure.set(row, { ...click, turn: started });
+    if (moved && e.again) say(`${e.message}。上面的数字是新的，没记上再点`, 'load');
+    else say(e.message + (e.again ? '，再点一次' : ''), row);
     if (e.clear) await load();  // what is on the screen is no longer true
   } finally {
     busy.delete(row);
@@ -145,14 +154,15 @@ function record(row, itemId, reminder, words) {
     body: { date: day(now), item_id: itemId, time: `${pad(now.getHours())}:${pad(now.getMinutes())}`, reminder },
   };
   act(row, () => call('/api/entries', { method: 'POST', body: click.body, headers: { 'X-Rid': click.rid } }), words,
-    (entry) => () => call(`/api/entries/${entry.id}`, { method: 'DELETE' })
-      .catch((e) => { if (e.status !== 404) throw e; }), click);  // gone already: that is what was asked for
+    // an undo for the record as this click made it; changed on another page since, it stays
+    (entry) => (entry.edits ? null : () => call(`/api/entries/${entry.id}?seen=0`, { method: 'DELETE' })
+      .catch((e) => { if (e.status !== 404) throw e; })), click);  // gone already: that is what was asked for
 }
 
 function skip(med, slot) {
   const body = { item_id: med.id, reminder: slot.id };
   act(med.id, () => call('/api/desk/skip', { method: 'POST', body }), `${when(slot)} 这次不吃`,
-    ({ at }) => () => call(`/api/desk/skip?${new URLSearchParams({ ...body, at })}`, { method: 'DELETE' }));  // a proxy may drop its body
+    ({ op }) => () => call(`/api/desk/skip?${new URLSearchParams({ ...body, op })}`, { method: 'DELETE' }));  // a proxy may drop its body
 }
 
 function takeBack() {

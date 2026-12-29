@@ -32,7 +32,7 @@ from . import cycles, desk
 from .db import connect, migrate
 from .seed import DEFAULT_SETTINGS, seed
 
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.4.1"
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 DAY = timedelta(days=1)
 
@@ -47,6 +47,7 @@ LEVEL_MAX = 9.9
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$", re.ASCII)
 RID_RE = re.compile(r"[A-Za-z0-9_-]{8,64}")
+UNDO_TIME = timedelta(minutes=10)  # how long a deleted entry can be put back
 DESK_KEY_DAYS = 30  # how long seen button presses, X-Rid values and replaced reminder settings are remembered
 EXPORT_FORMAT = "health-log"
 EXPORT_VERSION = 1
@@ -177,6 +178,11 @@ def category_dict(row: sqlite3.Row) -> dict:
 
 def entry_dict(row: sqlite3.Row) -> dict:
     return {k: row[k] for k in ("id", "date", "item_id", "value", "choice", "text", "time", "source", "created_at")}
+
+
+def entry_now(row: sqlite3.Row) -> dict:
+    """For a page: with how often it was changed, which an undo hands back."""
+    return {**entry_dict(row), "edits": row["edits"]}
 
 
 def get_item(conn: sqlite3.Connection, item_id: str) -> sqlite3.Row:
@@ -509,6 +515,38 @@ def restore_intervals(conn: sqlite3.Connection, intervals: dict[str, tuple[int, 
                 save_interval(conn, med.id, med.every, max(med.start, max(newer) + med.every * DAY), med.after)
 
 
+def same_entries(conn: sqlite3.Connection, incoming: list[tuple]) -> dict[int, int]:
+    """Which of the entries here each entry of a file stands for, one for one, by its place in
+    ``incoming``. Two cups or two doses can look the same and are still two. So the one that
+    is the very same goes first: written at the same moment, with the same id, answering the
+    same reminder. What then is left on both sides is paired off as it comes."""
+    groups: dict[tuple, list[int]] = {}
+    for n, (e, item, *what, _source, _written) in enumerate(incoming):
+        if item["kind"] not in SINGLE_KINDS:
+            groups.setdefault((item["id"], *what), []).append(n)
+    found: dict[int, int] = {}
+    for (item_id, d, value, choice, text, time), wanted in groups.items():
+        free = conn.execute(
+            "SELECT id, created_at, (SELECT date || ' ' || time FROM reminder_done WHERE entry_id = entries.id"
+            " ORDER BY date, time LIMIT 1) AS answers FROM entries WHERE date = ? AND item_id = ? AND value IS ?"
+            " AND choice IS ? AND text IS ? AND time IS ? ORDER BY id", (d, item_id, value, choice, text, time)).fetchall()
+        told = {}  # what the file says of each: its id, when it was written, the reminder it answered
+        for n in wanted:
+            e, written, slot = incoming[n][0], incoming[n][-1], desk.parse_reminder(incoming[n][0].get("reminder"))
+            told[n] = (e.get("id"), written and utc_text(written), f"{slot[1].isoformat()} {slot[2]}" if slot else None)
+        for alike in (lambda own, at, answers, r: (own, at, answers) == (r["id"], r["created_at"], r["answers"]),
+                      lambda own, at, answers, r: (at, answers) == (r["created_at"], r["answers"]),
+                      lambda own, at, answers, r: at == r["created_at"],
+                      lambda own, at, answers, r: answers is not None and answers == r["answers"],
+                      lambda own, at, answers, r: True):
+            for n in wanted:
+                row = None if n in found else next((r for r in free if alike(*told[n], r)), None)
+                if row is not None:
+                    found[n] = row["id"]
+                    free.remove(row)
+    return found
+
+
 def today_in(tz: ZoneInfo) -> date:
     return utc_now().astimezone(tz).date()
 
@@ -600,6 +638,22 @@ def insert_entry(conn: sqlite3.Connection, d: date, item_id: str, value: float |
                         (d.isoformat(), item_id, value, choice, text, time, utc_text(utc_now()))).lastrowid
 
 
+def forget_deleted(conn: sqlite3.Connection) -> None:
+    """Deleted entries are kept as long as an undo can ask for them, and a little longer."""
+    conn.execute("DELETE FROM deleted_entries WHERE at < ?", (utc_text(utc_now() - UNDO_TIME),))
+
+
+def untouched(entry: sqlite3.Row, seen: int | None) -> None:
+    """An undo says how often the entry had been changed when it saw it. Changed since, on
+    another page: that change stays."""
+    if seen is not None and entry["edits"] != seen:
+        bad("这一条后来改过了，没有撤销", 409)
+
+
+def interval_of(item: sqlite3.Row) -> list:
+    return [item["remind_every"], item["remind_from"], item["remind_after"]]
+
+
 def forget_old_keys(conn: sqlite3.Connection) -> None:
     for table, column in (("desk_keys", "at"), ("replaced_reminders", "until")):
         conn.execute(f"DELETE FROM {table} WHERE {column} < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)",
@@ -629,10 +683,11 @@ def waiting_slot(conn: sqlite3.Connection, tz: ZoneInfo, item_id: str, reminder:
     return next((s for s in desk.open_slots(med, [day], today_in(tz), tz) if s.time == hhmm), None)
 
 
-def settle(conn: sqlite3.Connection, item_id: str, day: date, hhmm: str, entry_id: int | None, at: datetime) -> None:
+def settle(conn: sqlite3.Connection, item_id: str, day: date, hhmm: str, entry_id: int | None, at: datetime,
+           op: str | None = None) -> None:
     """This one time is answered: by a record, or without one by a 跳过 or a 「不吃」."""
-    conn.execute("INSERT INTO reminder_done (item_id, date, time, status, entry_id, at) VALUES (?, ?, ?, ?, ?, ?)",
-                 (item_id, day.isoformat(), hhmm, "taken" if entry_id else "skipped", entry_id, utc_text(at)))
+    conn.execute("INSERT INTO reminder_done (item_id, date, time, status, entry_id, at, op) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                 (item_id, day.isoformat(), hhmm, "taken" if entry_id else "skipped", entry_id, utc_text(at), op))
 
 
 def today_state(conn: sqlite3.Connection, tz: ZoneInfo) -> dict:
@@ -832,6 +887,12 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.get("/api/health")
     def health(conn: sqlite3.Connection = Conn):
         version = conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_version").fetchone()[0]
+        try:  # what the newest code reads and writes is really there
+            for column, table in (("remind_from", "replaced_reminders"), ("edits", "entries"),
+                                  ("op", "reminder_done"), ("settings", "deleted_entries"), ("id", "origin")):
+                conn.execute(f"SELECT {column} FROM {table} LIMIT 0")
+        except sqlite3.OperationalError as exc:
+            return {"ok": False, "schema": version, "version": APP_VERSION, "detail": str(exc)}
         return {"ok": True, "schema": version, "version": APP_VERSION}
 
     @app.get("/api/config")
@@ -869,7 +930,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         count = conn.execute("SELECT COUNT(*) FROM entries WHERE item_id = ?", (item_id,)).fetchone()[0]
         if count and not with_entries:
             bad(f"这个项目有 {count} 条记录，要连记录一起删", 409)
-        for table in ("entries", "item_reminders", "reminder_done", "replaced_reminders"):
+        for table in ("entries", "item_reminders", "reminder_done", "replaced_reminders", "deleted_entries"):
             conn.execute(f"DELETE FROM {table} WHERE item_id = ?", (item_id,))
         conn.execute("DELETE FROM items WHERE id = ?", (item_id,))
         conn.execute("INSERT OR IGNORE INTO deleted_items (id) VALUES (?)", (item_id,))
@@ -1026,6 +1087,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         if x_rid is not None and not RID_RE.fullmatch(x_rid):
             bad("X-Rid 需要 8 到 64 个字母、数字、_ 或 -", 422)
         conn.execute("BEGIN IMMEDIATE")  # the same X-Rid twice at once must not add two records
+        forget_deleted(conn)
         if x_rid is not None:
             forget_old_keys(conn)
             seen = seen_key(conn, f"rid:{x_rid}")
@@ -1034,7 +1096,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 entry = conn.execute("SELECT * FROM entries WHERE id = ?", (int(seen),)).fetchone()
                 if entry is None:
                     bad("这条记录已经删掉了", 410)
-                return entry_dict(entry)
+                return entry_now(entry)
         d = parse_date(body.date)
         item = get_item(conn, body.item_id)
         value, choice, text, time = clean_entry(item, load_settings(conn), body.value, body.choice,
@@ -1050,8 +1112,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
                                     (d.isoformat(), item["id"])).fetchone()
         if existing:
             entry_id = existing["id"]
-            conn.execute("UPDATE entries SET value = ?, choice = ?, text = ?, time = ?, source = 'manual'"
-                         " WHERE id = ?", (value, choice, text, time, entry_id))
+            conn.execute("UPDATE entries SET value = ?, choice = ?, text = ?, time = ?, source = 'manual',"
+                         " edits = edits + 1 WHERE id = ?", (value, choice, text, time, entry_id))
         else:
             entry_id = insert_entry(conn, d, item["id"], value, choice, text, time)
         if slot:
@@ -1059,30 +1121,78 @@ def create_app(db_path: str | None = None) -> FastAPI:
         if x_rid is not None:
             conn.execute("INSERT INTO desk_keys (key, result) VALUES (?, ?)", (f"rid:{x_rid}", str(entry_id)))
         conn.commit()
-        return entry_dict(get_entry(conn, entry_id))
+        return entry_now(get_entry(conn, entry_id))
 
     @app.patch("/api/entries/{entry_id}")
-    def edit_entry(entry_id: int, body: EntryPatch, conn: sqlite3.Connection = Conn):
+    def edit_entry(entry_id: int, body: EntryPatch, seen: int | None = None, conn: sqlite3.Connection = Conn):
+        """seen: for an undo, see DELETE."""
+        conn.execute("BEGIN IMMEDIATE")
         entry = get_entry(conn, entry_id)
+        untouched(entry, seen)
         item = get_item(conn, entry["item_id"])
         merged = {k: entry[k] for k in ("value", "choice", "text", "time")}
         merged.update({k: getattr(body, k) for k in body.model_fields_set})
         value, choice, text, time = clean_entry(item, load_settings(conn), merged["value"], merged["choice"],
                                                 merged["text"], merged["time"])
-        conn.execute("UPDATE entries SET value = ?, choice = ?, text = ?, time = ?, source = 'manual'"
-                     " WHERE id = ?", (value, choice, text, time, entry_id))
+        conn.execute("UPDATE entries SET value = ?, choice = ?, text = ?, time = ?, source = 'manual',"
+                     " edits = edits + 1 WHERE id = ?", (value, choice, text, time, entry_id))
         conn.commit()
-        return entry_dict(get_entry(conn, entry_id))
+        return entry_now(get_entry(conn, entry_id))
 
     @app.delete("/api/entries/{entry_id}")
-    def delete_entry(entry_id: int, conn: sqlite3.Connection = Conn):
+    def delete_entry(entry_id: int, seen: int | None = None, conn: sqlite3.Connection = Conn):
+        """seen: the ``edits`` that the caller got with the entry. An undo sends it, so that
+        it takes back what it made and not what somebody made of it since.
+        The entry can be put back for a while, see restore."""
+        conn.execute("BEGIN IMMEDIATE")
         entry = get_entry(conn, entry_id)
-        if get_item(conn, entry["item_id"])["kind"] == "switch":
+        item = get_item(conn, entry["item_id"])
+        if item["kind"] == "switch":
             bad("月经开关请用 PUT /api/days/{date}/period")
+        untouched(entry, seen)
+        done = [dict(r) for r in conn.execute("SELECT * FROM reminder_done WHERE entry_id = ?", (entry_id,))]
+        forget_deleted(conn)
+        conn.execute("INSERT OR REPLACE INTO deleted_entries (id, item_id, entry, done, settings, at)"
+                     " VALUES (?, ?, ?, ?, ?, ?)",
+                     (entry_id, item["id"], json.dumps(dict(entry)), json.dumps(done),
+                      json.dumps(interval_of(item)), utc_text(utc_now())))
         conn.execute("DELETE FROM entries WHERE id = ?", (entry_id,))
         conn.execute("DELETE FROM reminder_done WHERE entry_id = ?", (entry_id,))  # its popup is unanswered again
         conn.commit()
-        return entry_dict(entry)
+        return entry_now(entry)
+
+    @app.post("/api/entries/{entry_id}/restore")
+    def restore_entry(entry_id: int, conn: sqlite3.Connection = Conn):
+        """The undo of a DELETE: the same entry again, with its id, the moment it was written
+        and the reminders it answered, so that everything worked out from those is as before.
+        Not when something took its place meanwhile: that stays, and the caller is told."""
+        conn.execute("BEGIN IMMEDIATE")
+        forget_deleted(conn)
+        back = conn.execute("SELECT * FROM entries WHERE id = ?", (entry_id,)).fetchone()
+        if back is not None:  # the answer to the first try got lost
+            conn.commit()
+            return entry_now(back)
+        kept = conn.execute("SELECT * FROM deleted_entries WHERE id = ?", (entry_id,)).fetchone()
+        if kept is None:
+            bad("这一条撤销不了了，请重新记", 410)
+        entry, item = json.loads(kept["entry"]), get_item(conn, kept["item_id"])
+        if item["kind"] in SINGLE_KINDS and conn.execute(
+                "SELECT 1 FROM entries WHERE date = ? AND item_id = ?", (entry["date"], item["id"])).fetchone():
+            bad("这一天后来又记了新的，没有恢复", 409)
+        if interval_of(item) != json.loads(kept["settings"]):
+            bad("提醒的设置后来改过，没有恢复，请重新记", 409)
+        done = json.loads(kept["done"])
+        for d in done:
+            if conn.execute("SELECT 1 FROM reminder_done WHERE item_id = ? AND date = ? AND time = ?",
+                            (d["item_id"], d["date"], d["time"])).fetchone():
+                bad("这一次后来又处理过了，没有恢复", 409)
+        for table, rows in (("entries", [entry]), ("reminder_done", done)):
+            for row in rows:
+                conn.execute(f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+                             list(row.values()))
+        conn.execute("DELETE FROM deleted_entries WHERE id = ?", (entry_id,))
+        conn.commit()
+        return entry_now(get_entry(conn, entry_id))
 
     # -- 小修桌面: what web/desk/sync.js asks for, and web/desk/today.js after it
 
@@ -1117,22 +1227,22 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.post("/api/desk/skip")
     def skip_dose(body: SkipIn, tz: ZoneInfo = Depends(caller_zone), conn: sqlite3.Connection = Conn):
-        """「不吃」: this one time is not asked for again, and nothing is recorded. ``at`` says
+        """「不吃」: this one time is not asked for again, and nothing is recorded. ``op`` says
         which 「不吃」 it is, for taking back this one and no other."""
         conn.execute("BEGIN IMMEDIATE")
-        slot, at = waiting_slot(conn, tz, body.item_id, body.reminder), utc_now()
+        slot, at, op = waiting_slot(conn, tz, body.item_id, body.reminder), utc_now(), secrets.token_hex(8)
         if slot is None:
             bad("这一次已经处理过了", 409)
-        settle(conn, body.item_id, slot.day, slot.time, None, at)
+        settle(conn, body.item_id, slot.day, slot.time, None, at, op)
         conn.commit()
-        return {"ok": True, "at": utc_text(at)}
+        return {"ok": True, "at": utc_text(at), "op": op}
 
     @app.delete("/api/desk/skip")
-    def take_back_skip(item_id: str, reminder: str, at: str, conn: sqlite3.Connection = Conn):
+    def take_back_skip(item_id: str, reminder: str, op: str, conn: sqlite3.Connection = Conn):
         _, day, hhmm = read_reminder(reminder)
         slot = (item_id, day.isoformat(), hhmm)
         conn.execute("DELETE FROM reminder_done WHERE item_id = ? AND date = ? AND time = ? AND status = 'skipped'"
-                     " AND at = ?", (*slot, at))
+                     " AND op = ?", (*slot, op))
         conn.commit()
         if conn.execute("SELECT 1 FROM reminder_done WHERE item_id = ? AND date = ? AND time = ?", slot).fetchone():
             bad("这一次在别处又处理过了", 409)
@@ -1243,6 +1353,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             "format": EXPORT_FORMAT,
             "version": EXPORT_VERSION,
             "exported_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "database": conn.execute("SELECT id FROM origin").fetchone()["id"],  # the ids below are this one's
             "settings": load_settings(conn),
             "categories": [category_dict(r) for r in conn.execute("SELECT * FROM categories ORDER BY sort, rowid")],
             # "next" is worked out, for people and for 0.3.0; the two after it are what it came from
@@ -1288,12 +1399,15 @@ def create_app(db_path: str | None = None) -> FastAPI:
         exists."""
         if body.get("format") != EXPORT_FORMAT or body.get("version") != EXPORT_VERSION:
             bad(f"需要 {EXPORT_FORMAT} v{EXPORT_VERSION} 格式的文件", 422)
-        added = {"categories": 0, "items": 0, "entries": 0, "skipped": 0, "missing_item": 0}
-        # entries of items deleted here (or missing from the file) are skipped and counted as missing_item
+        added = {"categories": 0, "items": 0, "entries": 0, "skipped": 0, "missing_item": 0, "unlinked": 0}
+        # entries of items deleted here (or missing from the file) are skipped and counted as missing_item;
+        # unlinked: entries that the file has answering a reminder which something else answers here
         pins: list[str] = []  # items marked on the strip in the file, in file order
         ids: dict[str, dict[int, int]] = {}  # per item: the file's entry ids, and the ones they have here
-        matched: set[int] = set()  # entries here that one of the file's stands for
         entry_id = 0
+        # An id says which entry it is only in the database that gave it out. Files from before
+        # 0.4.1 do not say where they are from: taken for this one's, as 0.4.0 did.
+        from_here = body.get("database") in (None, conn.execute("SELECT id FROM origin").fetchone()["id"])
         last_dose: dict[str, str] = {}  # by date, as far as the file goes
         # medications: every how many days, the next day, and the newest entry of the file when that was set
         intervals: dict[str, tuple[int, date, float]] = {}
@@ -1370,6 +1484,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     {k: v for k, v in body["settings"].items() if k in SETTING_RULES}))
                 settings = load_settings(conn)
             # in the order they were written: which came first matters for the next day of a medication
+            incoming = []
             for e in sorted(body.get("entries", []), key=lambda e: e.get("id") or 0):
                 d = parse_date(e.get("date"), "entries.date").isoformat()
                 item = conn.execute("SELECT * FROM items WHERE id = ?", (str(e.get("item_id")),)).fetchone()
@@ -1379,40 +1494,49 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 last_dose[item["id"]] = max(d, last_dose.get(item["id"], ""))
                 source = e.get("source") if e.get("source") in ("manual", "auto") else "manual"
                 if item["kind"] == "switch":
-                    value, choice, text, time = 1, None, None, None
+                    what = (1, None, None, None)
                 else:
-                    value, choice, text, time = clean_entry(item, settings, e.get("value"), e.get("choice"),
-                                                            e.get("text"), e.get("time"))
+                    what = clean_entry(item, settings, e.get("value"), e.get("choice"), e.get("text"), e.get("time"))
+                written = datetime.fromisoformat(e["created_at"]) if e.get("created_at") else None
+                incoming.append((e, item, d, *what, source, written))
+            same = same_entries(conn, incoming)
+            for n, (e, item, d, value, choice, text, time, source, written) in enumerate(incoming):
                 if item["kind"] in SINGLE_KINDS:
                     duplicate = conn.execute("SELECT id FROM entries WHERE date = ? AND item_id = ?",
                                              (d, item["id"])).fetchone()
-                else:  # two cups of water look the same and are still two: each stands for one of its own
-                    same = conn.execute(
-                        "SELECT id FROM entries WHERE date = ? AND item_id = ? AND value IS ? AND choice IS ?"
-                        " AND text IS ? AND time IS ? ORDER BY id", (d, item["id"], value, choice, text, time))
-                    duplicate = next((r for r in same.fetchall() if r["id"] not in matched), None)
+                    duplicate = duplicate and duplicate["id"]
+                else:
+                    duplicate = same.get(n)
                 if duplicate:
-                    entry_id = duplicate["id"]
+                    entry_id = duplicate
                     added["skipped"] += 1
                 else:
-                    written = datetime.fromisoformat(e["created_at"]) if e.get("created_at") else utc_now()
-                    # one that was deleted here gets its old place back, before those written after it
-                    own = int(e.get("id") or 0)
-                    place = conn.execute("SELECT :own WHERE :own > :last AND :own < (SELECT MAX(id) FROM entries)"
-                                         " AND NOT EXISTS (SELECT 1 FROM entries WHERE id = :own)",
+                    # one that was deleted here gets its old place back, before those written after it:
+                    # an id that this database has given out, that is free, and that keeps the file's order
+                    own = int(e.get("id") or 0) if from_here else 0
+                    place = conn.execute("SELECT :own WHERE :own > :last AND NOT EXISTS (SELECT 1 FROM entries WHERE id = :own)"
+                                         " AND :own <= (SELECT seq FROM sqlite_sequence WHERE name = 'entries')",
                                          {"own": own, "last": entry_id}).fetchone()
                     entry_id = conn.execute(
                         "INSERT INTO entries (id, date, item_id, value, choice, text, time, source, created_at)"
                         " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (place and own, d, item["id"], value, choice, text, time, source, utc_text(written))).lastrowid
+                        (place and own, d, item["id"], value, choice, text, time, source,
+                         utc_text(written or utc_now()))).lastrowid
                     added["entries"] += 1
-                matched.add(entry_id)
                 if e.get("id"):
                     ids.setdefault(item["id"], {})[e["id"]] = entry_id
                 if e.get("reminder") and (restore or not duplicate):
                     _, day, hhmm = read_reminder(e["reminder"], "entries.reminder")
-                    conn.execute("INSERT OR IGNORE INTO reminder_done (item_id, date, time, status, entry_id)"
-                                 " VALUES (?, ?, ?, 'taken', ?)", (item["id"], day.isoformat(), hhmm, entry_id))
+                    slot = (item["id"], day.isoformat(), hhmm)
+                    # one entry answers one reminder, and one reminder has one answer: what is here stays
+                    there = conn.execute("SELECT entry_id FROM reminder_done WHERE item_id = ? AND date = ? AND time = ?",
+                                         slot).fetchone()
+                    if there is None and not conn.execute("SELECT 1 FROM reminder_done WHERE entry_id = ?",
+                                                          (entry_id,)).fetchone():
+                        conn.execute("INSERT INTO reminder_done (item_id, date, time, status, entry_id, at)"
+                                     " VALUES (?, ?, ?, 'taken', ?, ?)", (*slot, entry_id, utc_text(written or utc_now())))
+                    elif there is None or there["entry_id"] != entry_id:
+                        added["unlinked"] += 1
             restore_intervals(conn, intervals, ids, last_dose)
         except (KeyError, TypeError, ValueError) as exc:
             conn.rollback()

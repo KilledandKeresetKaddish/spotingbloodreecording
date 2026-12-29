@@ -452,7 +452,7 @@ def test_a_press_is_recorded_at_the_moment_it_was_made(client, clock, db):  # B9
     clock.now = at("2030-03-01 12:00")
     add_med(client, "药物A", "11:00")
     clock.now = at("2030-03-07 09:00")  # it could only be sent five days later
-    r = press(client, "taken", "med.20300302.1100", pressed="2030-03-02T03:30:00+00:00")
+    r = press(client, "taken", "med.20300302.1100", pressed="2030-03-02T03:30:00Z")  # does not say where: here
     assert r.json() == {"result": "ok"}
     assert [e[1:3] for e in entries(db)] == [("2030-03-02", "11:30")]
 
@@ -1097,18 +1097,19 @@ def old_database(path, version, monkeypatch, tmp_path, *statements):
 
 
 def test_version_and_upgrade(client, clock, tmp_path, monkeypatch):  # B28
-    assert client.get("/api/health").json() == {"ok": True, "schema": 5, "version": "0.4.0"}
+    assert client.get("/api/health").json() == {"ok": True, "schema": 6, "version": "0.4.1"}
     # a database from before 0.2 keeps everything it has
     path = str(tmp_path / "old.db")
     old_database(path, 2, monkeypatch, tmp_path,
                  "INSERT INTO entries (date, item_id, value) VALUES ('2030-03-01', 'water', 500)")
-    tables = ("entries", "categories", "settings")
-    before = {t: rows(path, f"SELECT * FROM {t}") for t in tables}
+    tables = {"entries": "id, date, item_id, value, choice, text, time, source, created_at",  # as they were then
+              "categories": "*", "settings": "*"}
+    before = {t: rows(path, f"SELECT {columns} FROM {t}") for t, columns in tables.items()}
     with TestClient(create_app(path)) as c:
-        assert c.get("/api/health").json()["schema"] == 5
+        assert c.get("/api/health").json()["schema"] == 6
         record(c, "water", "2030-03-01")
-    for t in tables:
-        assert set(before[t]) <= set(rows(path, f"SELECT * FROM {t}"))
+    for t, columns in tables.items():
+        assert set(before[t]) <= set(rows(path, f"SELECT {columns} FROM {t}"))
 
 
 def test_upgrade_from_0_2(client, clock, tmp_path, monkeypatch):  # B28
@@ -1121,13 +1122,14 @@ def test_upgrade_from_0_2(client, clock, tmp_path, monkeypatch):  # B28
         "INSERT INTO entries (id, date, item_id, value, time) VALUES (7, '2030-03-01', 'i_a', 1, '09:00')",
         "INSERT INTO reminder_done (item_id, date, time, status, entry_id) VALUES ('i_a', '2030-02-28', '22:00', 'taken', 7)")
     clock.now = at("2030-03-01 12:00")
-    before = rows(path, "SELECT * FROM entries")
+    as_it_was = "SELECT id, date, item_id, value, choice, text, time, source, created_at FROM entries"
+    before = rows(path, as_it_was)
     with TestClient(create_app(path)) as c:
         assert list(bodies(c))[0] == "med.20300302.2200" and waters(c) == []  # water waits to be turned on
         item = config_item(c, "i_a")
         assert (item["reminders"], item["every"], item["next"]) == (["22:00"], 1, None)
         assert c.get("/api/settings").json()["water_remind"] == 0
-    assert rows(path, "SELECT * FROM entries") == before
+    assert rows(path, as_it_was) == before
     assert rows(path, "SELECT item_id FROM item_reminders") == [("i_a",)]
 
 

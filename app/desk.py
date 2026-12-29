@@ -341,14 +341,17 @@ def name_list(names: list[str]) -> str:
 
 def med_reminder(group: list[Slot], now: datetime, popups: dict[str, int]) -> dict:
     s = group[0]
-    rev = make_rev([s.med for s in group], now)
+    names = [s.med.name + ("（上次没记）" if s.again else "") for s in group]
+    body = name_list(names)
+    # one click for all of them only if the popup names every one of them and its rev can say
+    # what was confirmed; otherwise just 「挑着记」
+    rev = make_rev([s.med for s in group], now) if body == "、".join(names) else None
     return {
         "id": next_popup(reminder_id("med", s.day, s.time), popups),
         "rev": rev or make_rev([], now),
         "at": s.at.isoformat(),
         "title": "该吃药了",
-        "body": name_list([s.med.name + ("（上次没记）" if s.again else "") for s in group]),
-        # one click for all of them only if it can say what it confirmed; otherwise just 「挑着记」
+        "body": body,
         "actions": MED_ACTIONS if rev else MED_ACTIONS[1:],
         "open": WINDOW["id"],
         "late": MED_LATE,
@@ -436,11 +439,11 @@ def parse_reminder(value: Any) -> tuple[str, date, str, int] | None:
 
 
 def parse_moment(value: Any, tz: ZoneInfo) -> datetime | None:
-    """An ISO time that names its own time zone, by the clocks there. One in UTC does not say
-    where it was: by the caller's clocks."""
+    """An ISO time that names its own time zone, by the clocks there: +00:00 is a place too.
+    One that ends in Z is a plain UTC stamp and does not say where it was: by the caller's clocks."""
     try:
         at = datetime.fromisoformat(value) if isinstance(value, str) else None
-        if at is not None and at.tzinfo and not at.utcoffset():
+        if at is not None and value.endswith("Z"):
             at = at.astimezone(tz)
     except (ValueError, OverflowError):
         return None

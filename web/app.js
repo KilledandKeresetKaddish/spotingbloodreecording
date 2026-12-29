@@ -121,16 +121,29 @@ function tellDesk() {
   }, 2000);
 }
 
-function track(promise) {
-  pending = pending.then(() => promise).catch(() => {});
-  return promise;
+// Saves that happen by themselves. Those of one field go to the server one after the other, in
+// the order they were typed: sent side by side, an older one can arrive last and stay.
+const lines = new Map(); // what is saved -> the last save of it
+function track(what, run) {
+  const mine = (lines.get(what) || Promise.resolve()).then(run);
+  const settled = mine.catch(() => {});
+  lines.set(what, settled);
+  pending = Promise.all([pending, settled]);
+  settled.then(() => { if (lines.get(what) === settled) lines.delete(what); });
+  return mine;
 }
 
-const entryBody = (e) => ({ date: e.date, item_id: e.item_id, value: e.value, choice: e.choice, text: e.text, time: e.time });
 const addEntry = (body) => api('api/entries', { method: 'POST', body });
 const patchEntry = (id, body) => api(`api/entries/${id}`, { method: 'PATCH', body });
 const deleteEntry = (id) => api(`api/entries/${id}`, { method: 'DELETE' });
-const restoreEntry = (old) => patchEntry(old.id, { value: old.value, choice: old.choice, text: old.text, time: old.time });
+// The three undos. Each takes back what this page did and nothing that happened to the entry since:
+// a deleted one comes back as it was, with its place and the reminder it answered;
+const putBack = (old) => api(`api/entries/${old.id}/restore`, { method: 'POST' });
+// a new one goes, and a changed one gets its old values, unless it was changed again elsewhere.
+const takeBack = (made) => api(`api/entries/${made.id}`, { method: 'DELETE', query: { seen: made.edits } });
+const restoreEntry = (old, made) => api(`api/entries/${old.id}`, {
+  method: 'PATCH', query: { seen: made.edits }, body: { value: old.value, choice: old.choice, text: old.text, time: old.time },
+});
 
 // ---------------------------------------------------------------- tap / long-press
 
@@ -554,8 +567,8 @@ function toggleRow(items, date, entries, cat) {
       item.name, entry?.text ? h('small', {}, entry.text) : null);
     return pressable(chip, {
       tap: () => (entry
-        ? act(`已取消 · ${item.name}`, () => deleteEntry(entry.id), () => addEntry(entryBody(entry)))
-        : act(`已记录 · ${item.name}`, () => addEntry({ date, item_id: item.id }), (made) => deleteEntry(made.id))),
+        ? act(`已取消 · ${item.name}`, () => deleteEntry(entry.id), () => putBack(entry))
+        : act(`已记录 · ${item.name}`, () => addEntry({ date, item_id: item.id }), takeBack)),
       long: () => toggleSheet(item, date, entry),
     });
   }));
@@ -567,9 +580,9 @@ function toggleSheet(item, date, entry) {
   openSheet(item.name, `${mdw(date)} · 写下自己的内容`, ({ body, err, save }) => {
     const note = h('textarea', { id: 'sheet-note', class: 'field', rows: 3, maxlength: 4000, placeholder: '比如：去了哪里、多久', value: entry?.text || '' });
     body.append(group('备注', note, 'sheet-note'), err, sheetButtons({
-      onDelete: entry ? () => save(`已取消 · ${item.name}`, () => deleteEntry(entry.id), () => addEntry(entryBody(entry))) : null,
+      onDelete: entry ? () => save(`已取消 · ${item.name}`, () => deleteEntry(entry.id), () => putBack(entry)) : null,
       onDone: () => save(`已记录 · ${item.name}`, () => addEntry({ date, item_id: item.id, text: note.value }),
-        (made) => (entry ? restoreEntry(entry) : deleteEntry(made.id))),
+        (made) => (entry ? restoreEntry(entry, made) : takeBack(made))),
     }));
   });
 }
@@ -587,9 +600,9 @@ function levelBlock(item, date, entries, s) {
     const chip = h('button', { type: 'button', class: 'chip', 'aria-pressed': String(on) }, `${name} ${level}`);
     return pressable(chip, {
       tap: () => (on
-        ? act(`已取消 · ${item.name}`, () => deleteEntry(entry.id), () => addEntry(entryBody(entry)))
+        ? act(`已取消 · ${item.name}`, () => deleteEntry(entry.id), () => putBack(entry))
         : act(`已记录 · ${item.name} ${name} ${level}`, () => addEntry({ date, item_id: item.id, value: level, time: entry?.time, text: entry?.text }),
-          (made) => (entry ? restoreEntry(entry) : deleteEntry(made.id)))),
+          (made) => (entry ? restoreEntry(entry, made) : takeBack(made)))),
       long: () => levelSheet(item, date, entry, s),
     });
   }));
@@ -619,10 +632,10 @@ function levelSheet(item, date, entry, s) {
       group('备注', note, 'sheet-note'),
       err,
       sheetButtons({
-        onDelete: entry ? () => save(`已删除 · ${item.name}`, () => deleteEntry(entry.id), () => addEntry(entryBody(entry))) : null,
+        onDelete: entry ? () => save(`已删除 · ${item.name}`, () => deleteEntry(entry.id), () => putBack(entry)) : null,
         onDone: () => save(`已记录 · ${item.name} ${input.value}`,
           () => addEntry({ date, item_id: item.id, value: Number(input.value), time: time.value || null, text: note.value }),
-          (made) => (entry ? restoreEntry(entry) : deleteEntry(made.id))),
+          (made) => (entry ? restoreEntry(entry, made) : takeBack(made))),
       }));
   });
 }
@@ -650,10 +663,10 @@ function resultBlock(item, date, entries) {
     const chip = h('button', { type: 'button', class: 'chip', 'aria-pressed': String(on) }, opt);
     return pressable(chip, {
       tap: () => {
-        if (!on) return act(`已记录 · ${item.name} ${opt}`, () => addEntry({ date, item_id: item.id, choice: opt, time: nowTime() }), (made) => deleteEntry(made.id));
+        if (!on) return act(`已记录 · ${item.name} ${opt}`, () => addEntry({ date, item_id: item.id, choice: opt, time: nowTime() }), takeBack);
         const only = matching[0];
         if (matching.length === 1 && only.value == null && !only.text) {
-          return act(`已取消 · ${item.name} ${opt}`, () => deleteEntry(only.id), () => addEntry(entryBody(only)));
+          return act(`已取消 · ${item.name} ${opt}`, () => deleteEntry(only.id), () => putBack(only));
         }
         return resultSheet(item, date, matching[matching.length - 1], list);
       },
@@ -725,10 +738,10 @@ function resultSheet(item, date, entry, list, preset) {
       }, resultLine(item, e))))) : null,
       err,
       sheetButtons({
-        onDelete: entry ? () => save(`已删除 · ${item.name}`, () => deleteEntry(entry.id), () => addEntry(entryBody(entry))) : null,
+        onDelete: entry ? () => save(`已删除 · ${item.name}`, () => deleteEntry(entry.id), () => putBack(entry)) : null,
         onDone: () => save(`已记录 · ${item.name}`,
           () => (entry ? patchEntry(entry.id, payload()) : addEntry({ date, item_id: item.id, ...payload() })),
-          (made) => (entry ? restoreEntry(entry) : deleteEntry(made.id))),
+          (made) => (entry ? restoreEntry(entry, made) : takeBack(made))),
       }));
   });
 }
@@ -747,8 +760,8 @@ function medRow(items, date, entries) {
       item.name, doses.length ? h('small', {}, `${num(total)}${item.unit || ''}${doses.length > 1 ? ` · ${doses.length} 次` : ''}`) : null);
     return pressable(chip, {
       tap: () => {
-        if (!doses.length) return act(`已记录 · ${item.name}`, () => addEntry({ date, item_id: item.id, time: takenAt(date) }), (made) => deleteEntry(made.id));
-        if (doses.length === 1) return act(`已取消 · ${item.name}`, () => deleteEntry(doses[0].id), () => addEntry(entryBody(doses[0])));
+        if (!doses.length) return act(`已记录 · ${item.name}`, () => addEntry({ date, item_id: item.id, time: takenAt(date) }), takeBack);
+        if (doses.length === 1) return act(`已取消 · ${item.name}`, () => deleteEntry(doses[0].id), () => putBack(doses[0]));
         return amountSheet(item, date, null, doses);
       },
       long: () => amountSheet(item, date, null, doses),
@@ -784,12 +797,12 @@ function amountSheet(item, date, entry, list) {
       entry ? h('button', { type: 'button', class: 'link-btn', style: 'align-self:flex-start', onclick: () => amountSheet(item, date, null, list) }, '＋ 再记一次') : null,
       err,
       sheetButtons({
-        onDelete: entry ? () => save(`已删除 · ${item.name}`, () => deleteEntry(entry.id), () => addEntry(entryBody(entry))) : null,
+        onDelete: entry ? () => save(`已删除 · ${item.name}`, () => deleteEntry(entry.id), () => putBack(entry)) : null,
         onDone: () => {
           const payload = { value: Number(amount.value), time: time.value || null, text: water ? entry?.text : note.value };
           return save(`已记录 · ${item.name} ${num(payload.value)}${unit}`,
             () => (entry ? patchEntry(entry.id, payload) : addEntry({ date, item_id: item.id, ...payload })),
-            (made) => (entry ? restoreEntry(entry) : deleteEntry(made.id)));
+            (made) => (entry ? restoreEntry(entry, made) : takeBack(made)));
         },
       }));
   });
@@ -806,25 +819,29 @@ function numberRow(item, date, entries) {
     placeholder: item.role === 'temperature' ? '36.50' : item.role === 'weight' ? '0.0' : '—',
     value: entry ? num(entry.value) : '',
   });
-  input.addEventListener('change', () => track((async () => {
+  input.addEventListener('change', () => {
+    // what was typed now. A save can wait for the one before it, and by then the field says something else
     const raw = input.value.trim();
-    if (input.validity.badInput) { toast('数字格式不对，用小数点，比如 36.5'); return; }
-    try {
-      const old = entry;
-      if (!raw) {
-        if (!old) return;
-        await deleteEntry(old.id);
-        entry = null;
-        toast(`已清除 · ${item.name}`, () => addEntry(entryBody(old)));
-        return;
+    const wrong = input.validity.badInput;
+    track(`${date} ${item.id}`, async () => {
+      if (wrong) { toast('数字格式不对，用小数点，比如 36.5'); return; }
+      try {
+        const old = entry;
+        if (!raw) {
+          if (!old) return;
+          await deleteEntry(old.id);
+          entry = null;
+          toast(`已清除 · ${item.name}`, () => putBack(old));
+          return;
+        }
+        entry = await addEntry({ date, item_id: item.id, value: Number(raw), time: old?.time, text: old?.text });
+        const made = entry;
+        toast(`已记录 · ${item.name} ${raw}${item.unit || ''}`, () => (old ? restoreEntry(old, made) : takeBack(made)));
+      } catch (e) {
+        toast(e.message);
       }
-      entry = await addEntry({ date, item_id: item.id, value: Number(raw), time: old?.time, text: old?.text });
-      const made = entry;
-      toast(`已记录 · ${item.name} ${raw}${item.unit || ''}`, () => (old ? restoreEntry(old) : deleteEntry(made.id)));
-    } catch (e) {
-      toast(e.message);
-    }
-  })()));
+    });
+  });
   return h('div', { class: 'measure' },
     h('label', { for: id }, item.name),
     h('div', { class: 'row-actions', style: 'gap:6px' }, input, item.unit ? h('span', { class: 'unit' }, item.unit) : null));
@@ -838,7 +855,7 @@ function countRow(item, date, entries) {
   const unit = item.unit || '';
   const button = h('button', { type: 'button', class: 'chip outline' }, water ? '+1 杯' : `+${num(amount)}${unit}`);
   pressable(button, {
-    tap: () => act(`${item.name} +${num(amount)}${unit}`, () => addEntry({ date, item_id: item.id }), (made) => deleteEntry(made.id)),
+    tap: () => act(`${item.name} +${num(amount)}${unit}`, () => addEntry({ date, item_id: item.id }), takeBack),
     long: () => amountSheet(item, date, null, list),
   });
   const summary = h('button', {
@@ -857,25 +874,28 @@ function noteBlock(item, date, entries, cat) {
   const area = h('textarea', { id, class: 'note', rows: 4, maxlength: 4000, placeholder: '想写什么都可以', value: entry?.text || '' });
   let saved = area.value.trim();
   let timer = null;
+  let last = 0; // the newest save; only that one may say 已保存
   const save = () => {
     clearTimeout(timer);
     const text = area.value.trim();
     if (text === saved) return;
     saved = text;
-    track((async () => {
+    const mine = ++last;
+    track(`${date} ${item.id}`, async () => {
       try {
         if (!text) {
-          if (entry) await deleteEntry(entry.id);
+          if (entry) await deleteEntry(entry.id);  // by now the save before this one has said which entry it made
           entry = null;
         } else {
           entry = await addEntry({ date, item_id: item.id, text });
         }
-        status.textContent = '已保存';
+        if (mine === last) status.textContent = '已保存';
       } catch (e) {
+        if (mine !== last) return;
         saved = null;
         status.textContent = e.message;
       }
-    })());
+    });
   };
   area.addEventListener('input', () => { status.textContent = ''; clearTimeout(timer); timer = setTimeout(save, 800); });
   area.addEventListener('blur', save);
@@ -1131,7 +1151,7 @@ function autosave(run, note) {
     if (!Object.keys(change).length) return;
     const body = change;
     change = {};
-    track(run(body).catch((e) => { note.textContent = e.message; }));
+    track(run, () => run(body).catch((e) => { note.textContent = e.message; }));
   };
   $sheet.addEventListener('close', flush, { once: true });
   return (input, key, read) => input.addEventListener('input', () => {
@@ -1319,7 +1339,7 @@ function importControl() {
     try {
       const data = JSON.parse(await file.text());
       const r = await api('api/import', { method: 'POST', body: data, query: { restore: restore.checked ? 'true' : null } });
-      toast(`导入了 ${r.entries} 条记录（重复跳过 ${r.skipped} 条）`);
+      toast(`导入了 ${r.entries} 条记录（重复跳过 ${r.skipped} 条）${r.unlinked ? `，${r.unlinked} 条答的那次提醒这里已经另有回答，没有接上` : ''}`);
       state.config = null;
       await render();
     } catch (e) {
