@@ -150,7 +150,9 @@ def test_ticking_one_of_two_leaves_the_popup_alone(client, clock, db):
     assert send(client, shown, "2030-03-01 13:04", action="pick") == "ok"
     take(client, a, "med.20300301.1300", "2030-03-01", "13:05")
     skip(client, b, "med.20300301.1300")
-    assert bodies(client)["med.20300301.1300"] == "药物C"
+    # what is left comes as another popup, once, and not now: see test_ask_again.py
+    left = popup(client, "med.20300301.1300.2")
+    assert left["body"] == "药物C" and left["at"] == "2030-03-01T13:34:30+08:00"
     # and 「都吃了」 on the same popup on another computer: only what is left
     assert send(client, shown, "2030-03-01 13:06", key="k2") == "ok"
     assert [e[0] for e in written(db)] == [a, c]
