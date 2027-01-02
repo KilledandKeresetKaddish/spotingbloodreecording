@@ -375,10 +375,19 @@ def test_act_on_something_that_is_gone(client, due, db):  # row 8
     assert entries(db) == []
 
 
-@pytest.mark.parametrize("action, reminder", [("pick", MED), ("ok", MED), ("ok", WATER)])
-def test_act_that_only_says_seen(client, due, db, action, reminder):  # row 9
-    check_only_the_key(client, db, "ok", action, reminder)
+def test_act_that_only_says_seen(client, due, db):  # row 9, water
+    check_only_the_key(client, db, "ok", "ok", WATER)
     assert list(bodies(client))[:2] == [MED, WATER]
+
+
+@pytest.mark.parametrize("action", ["pick", "ok"])
+def test_act_that_records_nothing_yet(client, due, db, action):  # row 9, medication: see test_ask_again.py
+    before = dump(db, "desk_keys")
+    assert press(client, action, MED).json() == {"result": "ok"}
+    assert dump(db, "desk_keys") == before
+    assert dict(rows(db, "SELECT key, result FROM desk_keys")) == {
+        "act:k1": "ok", f"popup:{MED}": "1", f"again:{MED}": "2030-03-01T06:08:30Z"}
+    assert list(bodies(client))[:2] == [WATER, f"{MED}.2"]
 
 
 def test_taken_records_what_is_left(client, due, db):  # row 10
@@ -1097,7 +1106,7 @@ def old_database(path, version, monkeypatch, tmp_path, *statements):
 
 
 def test_version_and_upgrade(client, clock, tmp_path, monkeypatch):  # B28
-    assert client.get("/api/health").json() == {"ok": True, "schema": 6, "version": "0.4.2"}
+    assert client.get("/api/health").json() == {"ok": True, "schema": 6, "version": "0.4.3"}
     # a database from before 0.2 keeps everything it has
     path = str(tmp_path / "old.db")
     old_database(path, 2, monkeypatch, tmp_path,

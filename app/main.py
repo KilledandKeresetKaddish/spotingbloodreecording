@@ -32,7 +32,7 @@ from . import cycles, desk
 from .db import connect, migrate
 from .seed import DEFAULT_SETTINGS, seed
 
-APP_VERSION = "0.4.2"
+APP_VERSION = "0.4.3"
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 DAY = timedelta(days=1)
 
@@ -731,6 +731,12 @@ def popups_answered(conn: sqlite3.Connection) -> dict[str, int]:
             for r in conn.execute("SELECT key, result FROM desk_keys WHERE key GLOB 'popup:*'")}
 
 
+def asked_again(conn: sqlite3.Connection) -> dict[str, datetime]:
+    """For desk.feed: the id of a first popup -> when what was left after 「挑着记」 rings."""
+    return {r["key"].removeprefix("again:"): datetime.fromisoformat(r["result"])
+            for r in conn.execute("SELECT key, result FROM desk_keys WHERE key GLOB 'again:*'")}
+
+
 def carry_out(conn: sqlite3.Connection, act: dict, tz: ZoneInfo) -> str:
     """Do what a pressed button asks for. Returns ok, stale or refused."""
     # only what the popup was about, and only from around its own day on
@@ -752,10 +758,16 @@ def carry_out(conn: sqlite3.Connection, act: dict, tz: ZoneInfo) -> str:
                    for (item_id, *_), c in zip(press.settled, cleaned)]
     for (item_id, *slot, _), entry in zip(press.settled, entries):
         settle(conn, item_id, *slot, entry, press.at)
-    if press.status:
+    first = desk.reminder_id(cls, day, hhmm) if cls else None
+    picked = press.result == "ok" and cls == "med" and act.get("action") in ("pick", "ok")
+    # the same popup picked on a second computer does not put off what the first one put off
+    if picked and number > popups_answered(conn).get(first, 0):
+        conn.execute("INSERT OR REPLACE INTO desk_keys (key, result) VALUES (?, ?)",
+                     (f"again:{first}", utc_text(desk.asked_again(press.at, utc_now()))))
+    if press.status or picked:
         conn.execute("INSERT INTO desk_keys (key, result) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET"
                      " result = MAX(CAST(result AS INTEGER), CAST(excluded.result AS INTEGER))",
-                     (f"popup:{desk.reminder_id(cls, day, hhmm)}", str(number)))
+                     (f"popup:{first}", str(number)))
     return press.result
 
 
@@ -1216,7 +1228,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         """Read-only: the desk asks every few minutes, all day."""
         yesterday = today_in(tz) - DAY
         data = desk.feed(medications(conn, tz, yesterday), water_state(conn, tz, yesterday), utc_now(), tz,
-                         popups_answered(conn))
+                         popups_answered(conn), asked_again(conn))
         return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/desk/act")

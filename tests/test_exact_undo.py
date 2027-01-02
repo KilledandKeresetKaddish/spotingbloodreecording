@@ -574,7 +574,7 @@ def works(path):
     """Starts, twice, and everything that the newest version writes can be written."""
     for _ in range(2):
         with TestClient(create_app(path)) as c:
-            assert c.get("/api/health").json() == {"ok": True, "schema": 6, "version": "0.4.2"}
+            assert c.get("/api/health").json() == {"ok": True, "schema": 6, "version": "0.4.3"}
             a = add_med(c, "药物A")
             set_times(c, a, "13:00")
             set_times(c, a, "13:00", "22:00")
