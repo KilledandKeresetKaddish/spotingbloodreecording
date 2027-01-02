@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from test_desk import (
-    TORONTO, add_med, at, bodies, client, clock, db, entries, get_feed, record, rows,
+    SHANGHAI, TORONTO, add_med, at, bodies, client, clock, db, entries, get_feed, record, rows,
 )
 from test_late_and_restored import popup, send, written
 from test_window import skip, take
@@ -168,7 +168,8 @@ def test_the_next_day_starts_anew(client, desk):
     assert set(desk.ringing("2030-03-02 13:30")) == {"med.20300302.1300"}
 
 
-def test_a_dose_on_the_phone_is_not_recorded_twice(client, clock, desk, db):
+@pytest.mark.parametrize("sent_from", [SHANGHAI, TORONTO])  # the press can arrive after a flight
+def test_a_dose_on_the_phone_is_not_recorded_twice(client, clock, desk, db, sent_from):
     """Read as a time zone, 13:00 that rings at 15:10 would put the press before that dose."""
     a = add_med(client, "药物A", "13:00", "14:30")
     desk.ringing("2030-03-01 14:40")
@@ -178,5 +179,5 @@ def test_a_dose_on_the_phone_is_not_recorded_twice(client, clock, desk, db):
     clock.now = at("2030-03-01 15:15")
     record(client, a, "2030-03-01", "15:15")
     clock.now = at("2030-03-01 15:20")
-    assert send(client, shown, "2030-03-01 15:20", key="late") == "ok"
+    assert send(client, shown, "2030-03-01 15:20", key="late", headers=sent_from) == "ok"
     assert len(entries(db)) == 1

@@ -462,12 +462,13 @@ def parse_moment(value: Any, tz: ZoneInfo) -> datetime | None:
     return at if at is not None and at.tzinfo and 2000 <= at.year < 2100 else None
 
 
-def zone_of(day: date, hhmm: str, due: datetime | None, tz: ZoneInfo) -> tzinfo:
+def zone_of(day: date, hhmm: str, due: datetime | None, pressed: datetime, tz: ZoneInfo) -> tzinfo:
     """Where the computer was when a medication's popup was synced: its id says what the clocks
     there showed at the moment it was due. The press can arrive from somewhere else.
-    One that was asked again rang at another moment, which says nothing about that."""
+    One that was asked again rang at another moment, which says nothing about that: for it, by
+    the clocks where it was pressed."""
     if due and due.second:
-        return tz
+        return pressed.tzinfo
     ahead = wall(day, hhmm) - due.astimezone(timezone.utc).replace(tzinfo=None) if due else None
     return timezone(ahead) if ahead is not None and abs(ahead) <= timedelta(hours=14) else tz
 
@@ -512,7 +513,7 @@ def press(act: dict, meds: Iterable[Med], water: Water | None, tz: ZoneInfo) -> 
     rev = read_rev(act.get("rev"))
     if rev and not rev[1] and action in ("pick", "ok"):  # one with too many to name, only looked at
         rev = None
-    there = zone_of(day, hhmm, parse_moment(act.get("due"), tz), tz)
+    there = zone_of(day, hhmm, parse_moment(act.get("due"), tz), at, tz)
     group: list = [water] if water else []
     if cls == "med" and rev:
         group = [as_shown(m, day, hhmm, rev[0], there) for m in meds]
